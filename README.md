@@ -13,7 +13,7 @@ The intended system connects environmental sensing and device status to a dashbo
 ### Included in this repository
 
 - A FastAPI application with authentication, health, sensor, status, history, command, and camera routes.
-- A static HTML, CSS, and JavaScript dashboard. FastAPI does not serve the frontend files; host the dashboard separately.
+- An HTML, CSS, and JavaScript dashboard served by FastAPI at `/`, `/style.css`, and `/app.js`. The login page and assets are public; application data and API routes remain protected.
 - MQTT and MySQL client modules with environment-based configuration.
 - A versioned initial MySQL schema migration. It has **not** been applied automatically.
 - Camera upload authentication, upload validation, and local and S3-compatible storage adapters. Cloud storage is not configured here.
@@ -118,14 +118,24 @@ This binds the development server to loopback. The API health check is `GET /hea
 
 ### Serve the dashboard
 
-In a separate terminal, serve the static files over HTTP:
+The FastAPI app serves the dashboard from the repository's `frontend/` directory. With the backend running, open:
 
-```powershell
-cd frontend
-python -m http.server 5500 --bind 127.0.0.1
-```
+`http://127.0.0.1:8000/`
 
-Open `http://127.0.0.1:5500`. Set `CORS_ORIGINS` to that exact browser origin. The dashboard reads its non-secret API base URL from the `api-base-url` meta tag in `frontend/index.html`; update it if the API is hosted at a different address. The browser uses session cookies and CSRF protection for authenticated requests.
+For split frontend/backend development, the static files may still be hosted separately. Set `CORS_ORIGINS` to the exact browser origin and set the non-secret `api-base-url` meta tag in `frontend/index.html` to the API origin. The browser uses session cookies and CSRF protection for authenticated requests.
+
+## Railway deployment preparation
+
+The repository is structured so a Railway service can build from the repository root and serve both the dashboard and API from one origin. These settings are deployment instructions, not evidence that a Railway deployment has been configured or tested:
+
+1. Set the service **Root Directory** to `/` so both `backend/` and `frontend/` are available to the build and runtime.
+2. Set the build command to `python -m pip install -r backend/requirements.txt`.
+3. Set the start command to `cd backend && uvicorn main:app --host 0.0.0.0 --port $PORT`.
+4. Set the health check path to `/health` and configure `CORS_ORIGINS` with the exact HTTPS dashboard origin shown by Railway. Keep database, MQTT ingestion, scheduler, and device-command flags disabled for the initial web-only deployment.
+5. Configure a unique dashboard username, an accepted Argon2id password hash, and other required secrets through Railway's variable/secret settings. Do not add `.env` or secret values to Git.
+6. Use one backend instance until sessions are moved to shared storage. Configure private persistent camera storage before relying on uploaded images; local disk may be ephemeral.
+
+Railway supplies the `PORT` value to the start command. Review [`backend/CLOUD_DEPLOYMENT.md`](backend/CLOUD_DEPLOYMENT.md) for authentication, storage, and remaining security requirements. No Railway service configuration or deployment status is included in this repository.
 
 ## API routes
 
@@ -138,7 +148,9 @@ The committed FastAPI application defines these routes:
 | `POST` | `/auth/login` | Dashboard login |
 | `GET` | `/auth/session` | Current session status |
 | `POST` | `/auth/logout` | End dashboard session |
-| `GET` | `/`, `/sensors`, `/status` | Dashboard-authenticated data |
+| `GET` | `/` | Public dashboard shell; login required for application data |
+| `GET` | `/style.css`, `/app.js` | Public dashboard assets |
+| `GET` | `/sensors`, `/status` | Dashboard-authenticated data |
 | `GET` | `/history/sensors`, `/history/devices`, `/history/commands` | Dashboard-authenticated history |
 | `POST` | `/commands` | Authenticated admin plus explicit device-command configuration |
 | `POST` | `/camera/upload` | Separate camera-upload token |

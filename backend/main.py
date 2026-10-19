@@ -5,7 +5,8 @@ import uuid
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
@@ -65,6 +66,8 @@ app.state.auth_manager = AuthManager(
 )
 SESSION_COOKIE = "microgreen_session"
 CSRF_COOKIE = "microgreen_csrf"
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+PUBLIC_FRONTEND_PATHS = {"/", "/style.css", "/app.js"}
 
 @app.middleware("http")
 async def authentication_middleware(request: Request, call_next):
@@ -78,6 +81,8 @@ async def authentication_middleware(request: Request, call_next):
 
     camera_upload = request.method == "POST" and path == "/camera/upload"
     if request.method == "OPTIONS" or path == "/health":
+        response = await call_next(request)
+    elif request.method in {"GET", "HEAD"} and path in PUBLIC_FRONTEND_PATHS:
         response = await call_next(request)
     elif not camera_upload and path not in {"/auth/csrf", "/auth/login", "/auth/session"} and session is None:
         response = JSONResponse(status_code=401, content={"detail": "Authentication required"})
@@ -245,7 +250,7 @@ def health():
 
 @app.get("/")
 def root():
-    return {"message": "Microgreen Backend is running"}
+    return FileResponse(FRONTEND_DIR / "index.html", media_type="text/html")
 
 
 @app.get("/sensors")
@@ -393,3 +398,6 @@ async def get_camera_image(filename: str, request: Request):
         print("Camera storage failed; error type:", type(error).__name__)
         raise HTTPException(status_code=503, detail="Camera storage is unavailable") from None
     return Response(data, media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
+
+
+app.mount("/", StaticFiles(directory=FRONTEND_DIR), name="frontend-assets")

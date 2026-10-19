@@ -21,6 +21,14 @@ Copy `.env.example` to a private local `.env`, replace placeholders locally, and
 
 Web-only mode requires no database or MQTT credentials. Data routes remain behind dashboard authentication while `PUBLIC_DEPLOYMENT=true`; camera uploads additionally require `CAMERA_UPLOAD_TOKEN`.
 
+## Railway web-only service setup
+
+The app serves the dashboard shell at `GET /` and its static assets at `GET /style.css` and `GET /app.js`. Those three paths are public so visitors can reach the login form; sensor, status, history, camera retrieval, and other data routes still require dashboard authentication. The dashboard uses same-origin API requests when its `api-base-url` meta value is empty.
+
+For a Railway service built from this repository, set **Root Directory** to `/` so the runtime can access both `backend/` and the sibling `frontend/` directory. Use build command `python -m pip install -r backend/requirements.txt`, start command `cd backend && uvicorn main:app --host 0.0.0.0 --port $PORT`, and health check path `/health`. Railway provides `PORT`. Set `CORS_ORIGINS` to the exact HTTPS Railway service origin, and configure a non-placeholder `AUTH_USERNAME` and secure Argon2id `AUTH_PASSWORD_HASH` in Railway's secret settings. Keep database, MQTT ingestion, scheduler, and device commands disabled for the initial web-only launch.
+
+These instructions do not configure a Railway project or confirm a deployment. Verify the service's root directory, build/start commands, variables, health check, HTTPS domain, and deployment logs in Railway before considering it live. Keep a single instance until sessions use shared storage, and configure private persistent object storage before relying on camera uploads.
+
 ## Authentication and authorization
 
 The browser signs in at `/auth/login`. The API stores only a digest of a cryptographically random opaque session ID in process memory; login creates a fresh ID, and logout revokes it. Session cookies are HttpOnly, Secure in public mode, and SameSite Strict by default. `AUTH_COOKIE_SAMESITE=none` is available only in public mode for a cross-site hosted dashboard and requires HTTPS; exact CORS origins and CSRF checks remain required. Mutating browser requests need the CSRF cookie and `X-CSRF-Token` header, and must have an allowed `Origin`. Login attempts are throttled by client address.
@@ -35,7 +43,7 @@ The configured `AUTH_ROLE` is `viewer` by default. Device commands additionally 
 
 Sessions are process-local and are invalidated when the backend restarts. Run a single backend worker until a shared session store is implemented; multi-worker and multi-instance deployments need a shared session backend. Configure trusted proxy/client-IP handling and edge rate limits before relying on application login throttling alone.
 
-The dashboard reads a non-secret API URL from the `api-base-url` meta tag in `frontend/index.html`. Set it to the HTTPS backend URL when frontend and API are hosted separately. Configure `CORS_ORIGINS` to the exact frontend origin. The browser sends cookies with `credentials: include`; no password hash or server secret belongs in frontend files.
+The dashboard reads a non-secret API URL from the `api-base-url` meta tag in `frontend/index.html`. The empty default uses same-origin API requests. Set it to the HTTPS backend URL only when frontend and API are hosted separately, and configure `CORS_ORIGINS` to the exact frontend origin. The browser sends cookies with `credentials: include`; no password hash or server secret belongs in frontend files.
 
 ## Database schema migration
 

@@ -78,11 +78,27 @@ def allow_dummy_password(manager):
 
 
 class AuthenticationApiTests(unittest.TestCase):
+    def test_public_dashboard_shell_and_assets_keep_api_data_protected(self):
+        with test_client() as client:
+            page = client.get("/")
+            stylesheet = client.get("/style.css")
+            script = client.get("/app.js")
+            protected = client.get("/sensors")
+
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("text/html", page.headers["content-type"])
+        self.assertIn('id="loginPanel"', page.text)
+        self.assertEqual(stylesheet.status_code, 200)
+        self.assertIn("text/css", stylesheet.headers["content-type"])
+        self.assertEqual(script.status_code, 200)
+        self.assertIn("javascript", script.headers["content-type"])
+        self.assertEqual(protected.status_code, 401)
+
     def test_health_is_minimal_and_all_data_routes_require_authentication(self):
         with test_client() as client:
             self.assertEqual(client.get("/health").json(), {"status": "ok"})
             for path in (
-                "/", "/sensors", "/status", "/history/sensors", "/history/devices",
+                "/sensors", "/status", "/history/sensors", "/history/devices",
                 "/history/commands", "/camera/latest", "/camera/history",
                 "/camera/images/missing.jpg", "/auth/session", "/docs",
             ):
