@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="api-base-url" content="">
+
+    <title>Microgreen Control System</title>
+
+    <link rel="stylesheet" href="style.css">
+</head>
+
+<body>
+
+    <div class="container">
+
+        <section id="loginPanel" class="auth-panel" aria-labelledby="loginHeading">
+            <h1 id="loginHeading">Microgreen dashboard sign in</h1>
+            <p>Sign in to view cultivation data.</p>
+            <form id="loginForm">
+                <label for="loginUsername">Username</label>
+                <input id="loginUsername" name="username" autocomplete="username" required maxlength="128">
+                <label for="loginPassword">Password</label>
+                <input id="loginPassword" name="password" type="password" autocomplete="current-password" required maxlength="1024">
+                <button type="submit">Sign in</button>
+                <p id="loginMessage" role="status" aria-live="polite"></p>
+            </form>
+        </section>
+
+        <main id="dashboard" hidden>
+
+        <!-- Header -->
+        <header class="header">
+            <div>
+                <h1>🌱 Microgreen Control System</h1>
+                <p>IoT-Based Intelligent Microgreen Cultivation</p>
+            </div>
+
+            <div id="connectionStatus" class="status offline">
+                ● OFFLINE
+            </div>
+            <button id="logoutButton" type="button">Sign out</button>
+        </header>
+
+
+        <!-- Sensor Cards -->
+        <section class="sensor-grid">
+
+            <div class="sensor-card">
+                <div class="sensor-icon">🌡️</div>
+                <div>
+                    <h3>Temperature</h3>
+                    <p id="temperature">-- °C</p>
+                </div>
+            </div>
+
+            <div class="sensor-card">
+                <div class="sensor-icon">💧</div>
+                <div>
+                    <h3>Humidity</h3>
+                    <p id="humidity">-- %</p>
+                </div>
+            </div>
+
+            <div class="sensor-card">
+                <div class="sensor-icon">🌱</div>
+                <div>
+                    <h3>Soil Moisture</h3>
+                    <p id="moisture">-- %</p>
+                </div>
+            </div>
+
+        </section>
+
+        <section class="camera-section">
+
+    <h2>Latest Camera Image</h2>
+
+    <div class="camera-card">
+
+        <img
+            id="latestCameraImage"
+            alt="Latest microgreen camera image"
+        >
+
+        <p id="cameraTimestamp">
+            Waiting for camera image...
+        </p>
+
+    </div>
+
+</section>
+
+
+        <!-- Device Control -->
+        <section class="section">
+
+            <div class="section-header">
+                <h2>Device Control</h2>
+                <span>Manual Control</span>
+            </div>
+
+            <div class="device-grid">
+
+                <div class="device-card">
+                    <h3>Fan</h3>
+                    <div id="fanStatus" class="device-status">OFF</div>
+                    <button class="device-toggle" data-device="fan" disabled>
+                        Toggle
+                    </button>
+                </div>
+
+                <div class="device-card">
+                    <h3>Ventilation Fan</h3>
+                    <div id="ventilation_fanStatus" class="device-status">
+                        OFF
+                    </div>
+                    <button class="device-toggle" data-device="ventilation_fan" disabled>
+                        Toggle
+                    </button>
+                </div>
+
+                <div class="device-card">
+                    <h3>Peltier</h3>
+                    <div id="peltierStatus" class="device-status">OFF</div>
+                    <button class="device-toggle" data-device="peltier" disabled>
+                        Toggle
+                    </button>
+                </div>
+
+                <div class="device-card">
+                    <h3>Water Pump</h3>
+                    <div id="pumpStatus" class="device-status">OFF</div>
+                    <button class="device-toggle" data-device="pump" disabled>
+                        Toggle
+                    </button>
+                </div>
+
+                <div class="device-card">
+                    <h3>Humidifier</h3>
+                    <div id="humidifierStatus" class="device-status">
+                        OFF
+                    </div>
+                    <button class="device-toggle" data-device="humidifier" disabled>
+                        Toggle
+                    </button>
+                </div>
+
+                <div class="device-card">
+                    <h3>Grow Light</h3>
+                    <div id="grow_lightStatus" class="device-status">
+                        OFF
+                    </div>
+                    <button class="device-toggle" data-device="grow_light" disabled>
+                        Toggle
+                    </button>
+                </div>
+
+            </div>
+
+        </section>
+
+
+        <!-- Sensor History -->
+        <section class="section">
+
+            <div class="section-header">
+                <h2>Sensor History</h2>
+                <span>Latest Readings</span>
+            </div>
+
+            <div class="table-container">
+
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Time</th>
+                            <th>Temperature</th>
+                            <th>Humidity</th>
+                            <th>Moisture</th>
+                        </tr>
+                    </thead>
+
+                    <tbody id="sensorHistory">
+                        <tr>
+                            <td colspan="4">
+                                Loading...
+                            </td>
+                        </tr>
+                    </tbody>
+
+                </table>
+
+            </div>
+
+        </section>
+
+
+        <!-- Command History -->
+        <section class="section">
+
+            <div class="section-header">
+                <h2>Command History</h2>
+                <span>Recent Commands</span>
+            </div>
+
+            <div class="table-container">
+
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Time</th>
+                            <th>Device</th>
+                            <th>Action</th>
+                            <th>Duration</th>
+                            <th>Source</th>
+                        </tr>
+                    </thead>
+
+                    <tbody id="commandHistory">
+                        <tr>
+                            <td colspan="5">
+                                Loading...
+                            </td>
+                        </tr>
+                    </tbody>
+
+                </table>
+
+            </div>
+
+        </section>
+
+        </main>
+    </div>
+
+    <script src="app.js"></script>
+
+</body>
+</html>

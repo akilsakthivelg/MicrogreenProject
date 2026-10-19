@@ -1,0 +1,113 @@
+import unittest
+
+from config import get_mqtt_config, get_mysql_config, load_settings
+
+TEST_HASH = "$argon2id$v=19$m=65536,t=3,p=4$c2FsdHNhbHQ$AAAAAAAAAAAAAAAAAAAAAA"
+
+
+def private_settings(**extra):
+    values = {
+        "PUBLIC_DEPLOYMENT": "false",
+        "AUTH_USERNAME": "test-admin",
+        "AUTH_PASSWORD_HASH": TEST_HASH,
+        "AUTH_ROLE": "viewer",
+        "CORS_ORIGINS": "https://dashboard.example.invalid",
+    }
+    values.update(extra)
+    return values
+
+
+class ConfigLoadingTests(unittest.TestCase):
+    def test_safe_defaults_need_no_service_credentials(self):
+        settings = load_settings(private_settings())
+        self.assertFalse(settings["enable_database"])
+        self.assertFalse(settings["enable_mqtt_ingestion"])
+        self.assertFalse(settings["enable_scheduler"])
+        self.assertFalse(settings["enable_device_commands"])
+        self.assertFalse(settings["public_deployment"])
+        self.assertEqual(settings["cors_origins"], ["https://dashboard.example.invalid"])
+
+    def test_public_mode_rejects_missing_or_weak_auth_configuration(self):
+        with self.assertRaisesRegex(RuntimeError, "AUTH_USERNAME, AUTH_PASSWORD_HASH"):
+            load_settings({"PUBLIC_DEPLOYMENT": "true", "CORS_ORIGINS": "https://dashboard.example.invalid"})
+        with self.assertRaisesRegex(RuntimeError, "Argon2id") as caught:
+            load_settings(private_settings(AUTH_PASSWORD_HASH="plaintext-test-password"))
+        self.assertNotIn("plaintext-test-password", str(caught.exception))
+
+    def test_public_auth_configuration_uses_secure_cookie_defaults(self):
+        settings = load_settings(private_settings(
+            PUBLIC_DEPLOYMENT="true",
+            AUTH_ROLE="viewer",
+        ))
+        self.assertTrue(settings["public_deployment"])
+        self.assertEqual(settings["auth_cookie_samesite"], "strict")
+        with self.assertRaisesRegex(RuntimeError, "CORS_ORIGINS"):
+            load_settings(private_settings(PUBLIC_DEPLOYMENT="true", CORS_ORIGINS=""))
+        with self.assertRaisesRegex(RuntimeError, "ENABLE_SCHEDULER"):
+            load_settings(private_settings(PUBLIC_DEPLOYMENT="true", ENABLE_SCHEDULER="true"))
+        with self.assertRaisesRegex(RuntimeError, "secure range"):
+            load_settings(private_settings(AUTH_PASSWORD_HASH=TEST_HASH.replace("m=65536,t=3", "m=8192,t=1")))
+        with self.assertRaisesRegex(RuntimeError, "only with secure public cookies"):
+            load_settings(private_settings(AUTH_COOKIE_SAMESITE="none"))
+
+    def test_enabled_mqtt_reports_missing_names_without_values(self):
+        with self.assertRaisesRegex(RuntimeError, "MQTT_HOST, MQTT_PORT"):
+            load_settings(private_settings(ENABLE_MQTT_INGESTION="true"))
+
+    def test_service_configs_accept_dummy_values(self):
+        mqtt_config = get_mqtt_config({
+            "MQTT_HOST": "broker.example.invalid", "MQTT_PORT": "8883",
+            "MQTT_USERNAME": "dummy-user", "MQTT_PASSWORD": "dummy-password",
+        })
+        mysql_config = get_mysql_config({
+            "MYSQL_HOST": "db.example.invalid", "MYSQL_PORT": "3306",
+            "MYSQL_DATABASE": "dummy-db", "MYSQL_USER": "dummy-user",
+            "MYSQL_PASSWORD": "dummy-password",
+        })
+        self.assertEqual(mqtt_config["port"], 8883)
+        self.assertEqual(mysql_config["port"], 3306)
+
+    def test_commands_require_dependencies_and_admin_authorization(self):
+        with self.assertRaisesRegex(RuntimeError, "ENABLE_DEVICE_COMMANDS requires"):
+            load_settings(private_settings(ENABLE_DEVICE_COMMANDS="true"))
+        with self.assertRaisesRegex(RuntimeError, "AUTH_ROLE=admin"):
+            load_settings(private_settings(**{
+                "ENABLE_DATABASE": "true",
+                "MYSQL_HOST": "db.invalid", "MYSQL_PORT": "3306",
+                "MYSQL_DATABASE": "db", "MYSQL_USER": "user", "MYSQL_PASSWORD": "dummy",
+                "ENABLE_MQTT_INGESTION": "true", "MQTT_HOST": "mqtt.invalid",
+                "MQTT_PORT": "8883", "MQTT_USERNAME": "user", "MQTT_PASSWORD": "dummy",
+                "ENABLE_DEVICE_COMMANDS": "true",
+            }))
+
+    def test_cors_wildcard_and_invalid_upload_limit_are_rejected(self):
+        with self.assertRaisesRegex(RuntimeError, "CORS_ORIGINS"):
+            load_settings(private_settings(CORS_ORIGINS="*"))
+        with self.assertRaisesRegex(RuntimeError, "CAMERA_UPLOAD_MAX_BYTES"):
+            load_settings(private_settings(CAMERA_UPLOAD_MAX_BYTES="0"))
+        with self.assertRaisesRegex(RuntimeError, "CAMERA_UPLOAD_TOKEN"):
+            load_settings(private_settings(CAMERA_UPLOAD_TOKEN="too-short"))
+        settings = load_settings(private_settings())
+        self.assertIsNone(settings["camera_upload_token"])
+        self.assertEqual(settings["camera_upload_max_attempts"], 30)
+
+    def test_s3_configuration_uses_dummy_values_and_requires_private_tls_endpoint(self):
+        settings = load_settings(private_settings(
+            CAMERA_STORAGE_BACKEND="s3",
+            S3_ENDPOINT_URL="https://objects.example.invalid",
+            S3_BUCKET="dummy-private-bucket",
+            S3_REGION="test-region-1",
+            S3_ACCESS_KEY_ID="dummy-access-key",
+            S3_SECRET_ACCESS_KEY="dummy-secret-key",
+        ))
+        self.assertEqual(settings["camera_storage_backend"], "s3")
+        self.assertEqual(settings["s3"]["bucket"], "dummy-private-bucket")
+        with self.assertRaisesRegex(RuntimeError, "must use HTTPS"):
+            load_settings(private_settings(
+                PUBLIC_DEPLOYMENT="true", CAMERA_STORAGE_BACKEND="s3", S3_ENDPOINT_URL="http://objects.example.invalid",
+                S3_BUCKET="dummy-bucket", S3_REGION="test-region-1",
+            ))
+
+
+if __name__ == "__main__":
+    unittest.main()

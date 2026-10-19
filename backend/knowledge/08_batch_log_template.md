@@ -1,0 +1,28 @@
+# Red amaranthus batch log
+
+- Batch ID:
+- Seed supplier / lot:
+- Species/cultivar on packet:
+- Sowing date/time and seed mass:
+- Tray dimensions:
+- Substrate:
+- Sowing density/method:
+- Pre-soak procedure (if any):
+- Blackout start/end:
+- First emergence:
+- Lamp type and distance:
+- PPFD/DLI if measured:
+- Photoperiod:
+- Temperature/RH sensor placement:
+- Moisture sensor model and calibration:
+- Watering timestamps and duration/volume:
+- Fan/ventilation schedule:
+- Peltier use and measured effect:
+- Image references/timestamps:
+- Daily observations:
+- Suspected problems and checks:
+- Harvest date/time and fresh mass:
+- Visual quality:
+- Discarded amount/reason:
+- Cleaning after harvest:
+- Change to test next batch:

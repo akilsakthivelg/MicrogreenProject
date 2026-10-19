@@ -1,0 +1,311 @@
+import os
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from unittest.mock import patch
+
+# Tests use dummy settings and never load the developer's backend/.env.
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
+os.environ["PUBLIC_DEPLOYMENT"] = "false"
+os.environ["AUTH_USERNAME"] = "dashboard-admin"
+os.environ["AUTH_PASSWORD_HASH"] = "$argon2id$v=19$m=65536,t=3,p=4$c2FsdHNhbHQ$AAAAAAAAAAAAAAAAAAAAAA"
+os.environ["AUTH_ROLE"] = "viewer"
+os.environ["ENABLE_DATABASE"] = "false"
+os.environ["ENABLE_MQTT_INGESTION"] = "false"
+os.environ["ENABLE_SCHEDULER"] = "false"
+os.environ["ENABLE_DEVICE_COMMANDS"] = "false"
+os.environ["CAMERA_UPLOAD_MAX_BYTES"] = "32"
+CAMERA_TOKEN = "A" * 43  # Test-only placeholder; never a deployment credential.
+os.environ["CAMERA_UPLOAD_TOKEN"] = CAMERA_TOKEN
+os.environ["CORS_ORIGINS"] = "https://dashboard.example.invalid"
+
+from fastapi.testclient import TestClient
+
+from auth import LoginThrottle
+from camera_auth import CameraUploadAuthenticator
+from camera_storage import LocalCameraStorage
+from main import app
+from scheduler import scheduler as camera_scheduler, start_scheduler as scheduler_start
+
+
+ORIGIN = "https://dashboard.example.invalid"
+
+
+@contextmanager
+def test_client(test_mode=True, base_url="https://api.example.invalid"):
+    previous_mode = app.state.test_mode
+    old_throttle = app.state.auth_manager.throttle
+    old_camera_auth = app.state.camera_upload_auth
+    app.state.test_mode = test_mode
+    app.state.auth_manager.throttle = LoginThrottle(
+        app.state.settings["auth_max_login_attempts"],
+        app.state.settings["auth_login_window_seconds"],
+    )
+    app.state.camera_upload_auth = CameraUploadAuthenticator(
+        CAMERA_TOKEN,
+        app.state.settings["camera_upload_max_attempts"],
+        app.state.settings["camera_upload_rate_window_seconds"],
+    )
+    try:
+        with TestClient(app, base_url=base_url) as client:
+            yield client
+    finally:
+        app.state.test_mode = previous_mode
+        app.state.auth_manager.throttle = old_throttle
+        app.state.camera_upload_auth = old_camera_auth
+
+
+def fetch_csrf(client):
+    response = client.get("/auth/csrf", headers={"Origin": ORIGIN})
+    return response.json()["csrf_token"]
+
+
+def submit_login(client, password="correct-dummy-password", username="dashboard-admin"):
+    csrf = fetch_csrf(client)
+    return client.post(
+        "/auth/login",
+        json={"username": username, "password": password},
+        headers={"Origin": ORIGIN, "X-CSRF-Token": csrf},
+    )
+
+
+def allow_dummy_password(manager):
+    return patch.object(
+        manager,
+        "verify_credentials",
+        side_effect=lambda username, password: username == "dashboard-admin" and password == "correct-dummy-password",
+    )
+
+
+class AuthenticationApiTests(unittest.TestCase):
+    def test_health_is_minimal_and_all_data_routes_require_authentication(self):
+        with test_client() as client:
+            self.assertEqual(client.get("/health").json(), {"status": "ok"})
+            for path in (
+                "/", "/sensors", "/status", "/history/sensors", "/history/devices",
+                "/history/commands", "/camera/latest", "/camera/history",
+                "/camera/images/missing.jpg", "/auth/session", "/docs",
+            ):
+                with self.subTest(path=path):
+                    self.assertEqual(client.get(path).status_code, 401)
+            self.assertEqual(client.post("/commands", json={"device": "pump", "action": "ON"}).status_code, 401)
+            self.assertEqual(client.post("/camera/upload", files={"file": ("a.jpg", b"x", "image/jpeg")}).status_code, 401)
+            token_headers = {"X-Camera-Upload-Token": CAMERA_TOKEN}
+            self.assertEqual(client.get("/sensors", headers=token_headers).status_code, 401)
+            self.assertEqual(client.get("/camera/latest", headers=token_headers).status_code, 401)
+            self.assertEqual(client.post("/commands", json={"device": "pump", "action": "ON"}, headers=token_headers).status_code, 401)
+
+    def test_camera_upload_authentication_is_separate_from_dashboard_session(self):
+        with test_client() as client:
+            missing = client.post("/camera/upload", files={"file": ("a.jpg", b"x", "image/jpeg")})
+            invalid = client.post(
+                "/camera/upload", files={"file": ("a.jpg", b"x", "image/jpeg")},
+                headers={"X-Camera-Upload-Token": "wrong-camera-token"},
+            )
+            valid_but_invalid_jpeg = client.post(
+                "/camera/upload", files={"file": ("a.jpg", b"not-jpeg", "image/jpeg")},
+                headers={"X-Camera-Upload-Token": CAMERA_TOKEN},
+            )
+        self.assertEqual(missing.status_code, 401)
+        self.assertEqual(invalid.status_code, 401)
+        self.assertEqual(valid_but_invalid_jpeg.status_code, 400)
+
+    def test_valid_camera_credential_uploads_without_dashboard_session(self):
+        jpeg = b"\xff\xd8\xff\x00\xff\xd9"
+        with patch.object(app.state.camera_storage, "save") as save, test_client() as client:
+            response = client.post(
+                "/camera/upload", files={"file": ("camera.jpg", jpeg, "image/jpeg")},
+                headers={"X-Camera-Upload-Token": CAMERA_TOKEN},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["success"])
+        save.assert_called_once()
+
+    def test_camera_upload_fails_closed_when_credential_is_unconfigured(self):
+        previous_auth = app.state.camera_upload_auth
+        app.state.camera_upload_auth = CameraUploadAuthenticator(
+            None,
+            app.state.settings["camera_upload_max_attempts"],
+            app.state.settings["camera_upload_rate_window_seconds"],
+        )
+        try:
+            with test_client() as client:
+                app.state.camera_upload_auth = CameraUploadAuthenticator(
+                    None,
+                    app.state.settings["camera_upload_max_attempts"],
+                    app.state.settings["camera_upload_rate_window_seconds"],
+                )
+                response = client.post(
+                    "/camera/upload", files={"file": ("a.jpg", b"x", "image/jpeg")},
+                    headers={"X-Camera-Upload-Token": CAMERA_TOKEN},
+                )
+            self.assertEqual(response.status_code, 503)
+            self.assertNotIn(CAMERA_TOKEN, response.text)
+        finally:
+            app.state.camera_upload_auth = previous_auth
+
+    def test_camera_upload_attempts_are_rate_limited(self):
+        with test_client() as client:
+            app.state.camera_upload_auth = CameraUploadAuthenticator(CAMERA_TOKEN, 1, 60)
+            headers = {"X-Camera-Upload-Token": "invalid-camera-token"}
+            first = client.post("/camera/upload", files={"file": ("a.jpg", b"x", "image/jpeg")}, headers=headers)
+            second = client.post("/camera/upload", files={"file": ("a.jpg", b"x", "image/jpeg")}, headers=headers)
+        self.assertEqual(first.status_code, 401)
+        self.assertEqual(second.status_code, 429)
+
+    def test_invalid_credentials_are_generic_and_do_not_create_session(self):
+        manager = app.state.auth_manager
+        with allow_dummy_password(manager), test_client() as client:
+            response = submit_login(client, password="wrong-dummy-password")
+            self.assertEqual(response.status_code, 401)
+            self.assertEqual(response.json(), {"detail": "Invalid username or password"})
+            self.assertIsNone(client.cookies.get("microgreen_session"))
+            self.assertEqual(client.get("/auth/session").status_code, 401)
+
+    def test_csrf_and_origin_are_required_for_login(self):
+        with test_client() as client:
+            csrf = fetch_csrf(client)
+            missing = client.post("/auth/login", json={"username": "dashboard-admin", "password": "dummy"})
+            self.assertEqual(missing.status_code, 403)
+            bad_origin = client.post(
+                "/auth/login", json={"username": "dashboard-admin", "password": "dummy"},
+                headers={"Origin": "https://attacker.example.invalid", "X-CSRF-Token": csrf},
+            )
+            self.assertEqual(bad_origin.status_code, 403)
+
+    def test_login_rotates_session_id_session_works_and_logout_revokes_it(self):
+        manager = app.state.auth_manager
+        with allow_dummy_password(manager), test_client() as client:
+            client.cookies.set("microgreen_session", "fixed-attacker-chosen-value", domain="api.example.invalid", path="/")
+            response = submit_login(client)
+            self.assertEqual(response.status_code, 200)
+            session_id = client.cookies.get("microgreen_session")
+            self.assertNotEqual(session_id, "fixed-attacker-chosen-value")
+            self.assertTrue(response.json()["authenticated"])
+            self.assertFalse(response.json()["can_control"])
+
+            session_response = client.get("/auth/session")
+            self.assertEqual(session_response.status_code, 200)
+            self.assertEqual(client.get("/sensors").status_code, 200)
+
+            csrf = session_response.json()["csrf_token"]
+            no_csrf = client.post("/auth/logout", headers={"Origin": ORIGIN})
+            self.assertEqual(no_csrf.status_code, 403)
+            logout = client.post("/auth/logout", headers={"Origin": ORIGIN, "X-CSRF-Token": csrf})
+            self.assertEqual(logout.status_code, 200)
+            self.assertEqual(client.get("/auth/session").status_code, 401)
+
+    def test_public_session_cookies_are_secure_httponly_and_strict(self):
+        manager = app.state.auth_manager
+        public_mode = app.state.settings["public_deployment"]
+        app.state.settings["public_deployment"] = True
+        try:
+            with allow_dummy_password(manager), test_client(base_url="https://api.example.invalid") as client:
+                response = submit_login(client)
+                self.assertEqual(response.status_code, 200)
+                cookie_headers = response.headers.get_list("set-cookie")
+                session_cookie = next(value for value in cookie_headers if value.startswith("microgreen_session="))
+                self.assertIn("httponly", session_cookie.lower())
+                self.assertIn("secure", session_cookie.lower())
+                self.assertIn("samesite=strict", session_cookie.lower())
+                self.assertIn("max-age=28800", session_cookie.lower())
+        finally:
+            app.state.settings["public_deployment"] = public_mode
+
+    def test_authenticated_user_still_cannot_control_devices_when_disabled(self):
+        manager = app.state.auth_manager
+        previous_role = manager.role
+        manager.role = "admin"
+        try:
+            with allow_dummy_password(manager), test_client(test_mode=False) as client:
+                self.assertEqual(submit_login(client).status_code, 200)
+                csrf = client.get("/auth/session").json()["csrf_token"]
+                self.assertFalse(client.get("/auth/session").json()["can_control"])
+                with patch("main.send_command") as publish, patch("main.save_command") as save:
+                    response = client.post(
+                        "/commands", json={"device": "pump", "action": "ON"},
+                        headers={"Origin": ORIGIN, "X-CSRF-Token": csrf},
+                    )
+                self.assertEqual(response.status_code, 503)
+                publish.assert_not_called()
+                save.assert_not_called()
+        finally:
+            manager.role = previous_role
+
+    def test_viewer_role_is_separate_from_device_control_flag(self):
+        manager = app.state.auth_manager
+        with allow_dummy_password(manager), test_client(test_mode=False) as client:
+            self.assertEqual(submit_login(client).status_code, 200)
+            csrf = client.get("/auth/session").json()["csrf_token"]
+            with patch.dict(app.state.settings, {"enable_device_commands": True}), patch("main.send_command") as publish:
+                response = client.post(
+                    "/commands", json={"device": "pump", "action": "ON"},
+                    headers={"Origin": ORIGIN, "X-CSRF-Token": csrf},
+                )
+            self.assertEqual(response.status_code, 403)
+            publish.assert_not_called()
+
+    def test_login_brute_force_limit(self):
+        manager = app.state.auth_manager
+        with patch.object(manager, "verify_credentials", return_value=False) as verify, test_client() as client:
+            for _ in range(app.state.settings["auth_max_login_attempts"]):
+                self.assertEqual(submit_login(client, password="wrong").status_code, 401)
+            blocked = submit_login(client, password="wrong")
+            self.assertEqual(blocked.status_code, 429)
+            self.assertEqual(verify.call_count, app.state.settings["auth_max_login_attempts"])
+
+    def test_login_throttle_cannot_be_bypassed_by_changing_username(self):
+        manager = app.state.auth_manager
+        with patch.object(manager, "verify_credentials", return_value=False) as verify, test_client() as client:
+            for attempt in range(app.state.settings["auth_max_login_attempts"]):
+                self.assertEqual(submit_login(client, password="wrong", username=f"guess-{attempt}").status_code, 401)
+            self.assertEqual(submit_login(client, password="wrong", username="another-guess").status_code, 429)
+            self.assertEqual(verify.call_count, app.state.settings["auth_max_login_attempts"])
+
+    def test_authenticated_history_uses_mocked_database_helpers_only(self):
+        manager = app.state.auth_manager
+        with allow_dummy_password(manager), test_client() as client:
+            self.assertEqual(submit_login(client).status_code, 200)
+            with (
+                patch.dict(app.state.settings, {"enable_database": True}),
+                patch("main.get_sensor_history", return_value=[]) as sensor_history,
+                patch("main.get_device_history", return_value=[]) as device_history,
+                patch("main.get_command_history", return_value=[]) as command_history,
+            ):
+                self.assertEqual(client.get("/history/sensors").json(), [])
+                self.assertEqual(client.get("/history/devices").json(), [])
+                self.assertEqual(client.get("/history/commands").json(), [])
+            sensor_history.assert_called_once_with(100)
+            device_history.assert_called_once_with(100)
+            command_history.assert_called_once_with(100)
+
+    def test_authenticated_camera_upload_validation_does_not_write_files(self):
+        manager = app.state.auth_manager
+        previous_storage = app.state.camera_storage
+        test_dir = Path(__file__).resolve().parent / "uploads" / ".auth-upload-test-storage"
+        self.assertFalse(test_dir.exists())
+        app.state.camera_storage = LocalCameraStorage(test_dir)
+        try:
+            with allow_dummy_password(manager), test_client() as client:
+                self.assertEqual(submit_login(client).status_code, 200)
+                csrf = client.get("/auth/session").json()["csrf_token"]
+                headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf, "X-Camera-Upload-Token": CAMERA_TOKEN}
+                invalid = client.post("/camera/upload", files={"file": ("bad.jpg", b"not-jpeg", "image/jpeg")}, headers=headers)
+                oversized = client.post("/camera/upload", files={"file": ("large.jpg", b"\xff\xd8\xff" + b"x" * 32 + b"\xff\xd9", "image/jpeg")}, headers=headers)
+            self.assertEqual(invalid.status_code, 400)
+            self.assertEqual(oversized.status_code, 413)
+            self.assertFalse(test_dir.exists())
+        finally:
+            app.state.camera_storage = previous_storage
+
+    def test_scheduler_remains_disabled(self):
+        self.assertFalse(camera_scheduler.running)
+        with patch.object(camera_scheduler, "add_job") as add_job, patch.object(camera_scheduler, "start") as start_call:
+            scheduler_start()
+        add_job.assert_not_called()
+        start_call.assert_not_called()
+        self.assertFalse(camera_scheduler.running)
+
+
+if __name__ == "__main__":
+    unittest.main()
