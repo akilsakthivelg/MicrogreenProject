@@ -1,1 +1,10 @@
--r backend/requirements.txt
+# Canonical runtime dependency list for the application.
+fastapi>=0.110,<1
+uvicorn[standard]>=0.27,<1
+python-multipart>=0.0.9
+paho-mqtt>=2,<3
+mysql-connector-python>=8.3,<10
+python-dotenv>=1,<2
+APScheduler>=3.10,<4
+boto3>=1.34,<2
+argon2-cffi>=23.1,<26
