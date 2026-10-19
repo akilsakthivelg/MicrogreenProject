@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from pathlib import Path
 import hashlib
+import logging
 import uuid
 
 from fastapi import FastAPI, HTTPException, Request
@@ -27,6 +28,7 @@ from state_manager import get_sensors, get_status
 
 load_backend_env()
 SETTINGS = load_settings()
+logger = logging.getLogger(__name__)
 
 
 class CommandRequest(BaseModel):
@@ -91,6 +93,8 @@ async def authentication_middleware(request: Request, call_next):
         if request.method in {"POST", "PUT", "PATCH", "DELETE"} and not camera_upload:
             origin = request.headers.get("origin", "")
             if not origin or origin not in settings["cors_origins"]:
+                if path == "/auth/login":
+                    logger.warning("auth_login_rejected stage=origin_check")
                 response = JSONResponse(status_code=403, content={"detail": "Request origin is not allowed"})
                 return _harden_response(response, settings)
             cookie_token = request.cookies.get(CSRF_COOKIE)
@@ -100,9 +104,14 @@ async def authentication_middleware(request: Request, call_next):
             else:
                 valid_csrf = session is not None and manager.csrf_is_valid(session, cookie_token, header_token)
             if not valid_csrf:
+                if path == "/auth/login":
+                    logger.warning("auth_login_rejected stage=csrf_check")
                 response = JSONResponse(status_code=403, content={"detail": "CSRF validation failed"})
                 return _harden_response(response, settings)
         response = await call_next(request)
+
+    if path == "/auth/login" and response.status_code == 422:
+        logger.warning("auth_login_rejected stage=request_validation")
 
     if session is not None or path.startswith("/auth/"):
         response.headers["Cache-Control"] = "no-store"
@@ -163,20 +172,24 @@ def login(credentials: LoginRequest, request: Request):
     identity = hashlib.sha256(remote.encode()).hexdigest()
     retry_after = manager.throttle.retry_after(identity)
     if retry_after is not None:
+        logger.warning("auth_login_rejected stage=rate_limit")
         response = JSONResponse(status_code=429, content={"detail": "Too many login attempts"}, headers={"Retry-After": str(retry_after)})
         response.delete_cookie(CSRF_COOKIE, path="/", secure=settings["public_deployment"], samesite=settings["auth_cookie_samesite"])
         return response
     try:
         valid = manager.verify_credentials(credentials.username, credentials.password)
     except AuthDependencyUnavailable:
+        logger.error("auth_login_unavailable stage=credential_verification")
         return JSONResponse(status_code=503, content={"detail": "Authentication is temporarily unavailable"})
     if not valid:
+        logger.warning("auth_login_rejected stage=credential_verification")
         manager.throttle.failed(identity)
         response = JSONResponse(status_code=401, content={"detail": "Invalid username or password"})
         response.delete_cookie(CSRF_COOKIE, path="/", secure=settings["public_deployment"], samesite=settings["auth_cookie_samesite"])
         return response
     manager.throttle.succeeded(identity)
     session_token, session = manager.create_session(old_token=request.cookies.get(SESSION_COOKIE))
+    logger.info("auth_login_succeeded stage=session_created")
     response = JSONResponse({
         "authenticated": True,
         "username": session.username,

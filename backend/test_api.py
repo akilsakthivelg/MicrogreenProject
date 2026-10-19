@@ -171,45 +171,81 @@ class AuthenticationApiTests(unittest.TestCase):
 
     def test_invalid_credentials_are_generic_and_do_not_create_session(self):
         manager = app.state.auth_manager
-        with allow_dummy_password(manager), test_client() as client:
-            response = submit_login(client, password="wrong-dummy-password")
-            self.assertEqual(response.status_code, 401)
-            self.assertEqual(response.json(), {"detail": "Invalid username or password"})
-            self.assertIsNone(client.cookies.get("microgreen_session"))
-            self.assertEqual(client.get("/auth/session").status_code, 401)
+        with self.assertLogs("main", level="WARNING") as logs:
+            with allow_dummy_password(manager), test_client() as client:
+                response = submit_login(client, password="wrong-dummy-password")
+                self.assertEqual(response.status_code, 401)
+                self.assertEqual(response.json(), {"detail": "Invalid username or password"})
+                self.assertIsNone(client.cookies.get("microgreen_session"))
+                self.assertEqual(client.get("/auth/session").status_code, 401)
+        self.assertTrue(any("stage=credential_verification" in entry for entry in logs.output))
+        self.assertNotIn("wrong-dummy-password", "\n".join(logs.output))
 
     def test_csrf_and_origin_are_required_for_login(self):
-        with test_client() as client:
-            csrf = fetch_csrf(client)
-            missing = client.post("/auth/login", json={"username": "dashboard-admin", "password": "dummy"})
-            self.assertEqual(missing.status_code, 403)
-            bad_origin = client.post(
-                "/auth/login", json={"username": "dashboard-admin", "password": "dummy"},
-                headers={"Origin": "https://attacker.example.invalid", "X-CSRF-Token": csrf},
-            )
+        manager = app.state.auth_manager
+        with patch.object(manager, "verify_credentials") as verify:
+            with self.assertLogs("main", level="WARNING") as logs, test_client() as client:
+                missing_csrf = client.post(
+                    "/auth/login", json={"username": "dashboard-admin", "password": "dummy"},
+                    headers={"Origin": ORIGIN},
+                )
+                csrf = fetch_csrf(client)
+                invalid_csrf = client.post(
+                    "/auth/login", json={"username": "dashboard-admin", "password": "dummy"},
+                    headers={"Origin": ORIGIN, "X-CSRF-Token": "incorrect-dummy-csrf"},
+                )
+                csrf = fetch_csrf(client)
+                bad_origin = client.post(
+                    "/auth/login", json={"username": "dashboard-admin", "password": "dummy"},
+                    headers={"Origin": "https://attacker.example.invalid", "X-CSRF-Token": csrf},
+                )
+            self.assertEqual(missing_csrf.status_code, 403)
+            self.assertEqual(invalid_csrf.status_code, 403)
             self.assertEqual(bad_origin.status_code, 403)
+            self.assertEqual(missing_csrf.json()["detail"], "CSRF validation failed")
+            self.assertEqual(invalid_csrf.json()["detail"], "CSRF validation failed")
+            self.assertEqual(bad_origin.json()["detail"], "Request origin is not allowed")
+            verify.assert_not_called()
+        entries = "\n".join(logs.output)
+        self.assertIn("stage=csrf_check", entries)
+        self.assertIn("stage=origin_check", entries)
+        self.assertNotIn("incorrect-dummy-csrf", entries)
+
+    def test_malformed_login_content_type_is_422_not_authentication_403(self):
+        with self.assertLogs("main", level="WARNING") as logs, test_client() as client:
+            csrf = fetch_csrf(client)
+            response = client.post(
+                "/auth/login",
+                content='{"username":"dashboard-admin","password":"dummy"}',
+                headers={"Origin": ORIGIN, "X-CSRF-Token": csrf, "Content-Type": "text/plain"},
+            )
+        self.assertEqual(response.status_code, 422)
+        self.assertTrue(any("stage=request_validation" in entry for entry in logs.output))
 
     def test_login_rotates_session_id_session_works_and_logout_revokes_it(self):
         manager = app.state.auth_manager
-        with allow_dummy_password(manager), test_client() as client:
-            client.cookies.set("microgreen_session", "fixed-attacker-chosen-value", domain="api.example.invalid", path="/")
-            response = submit_login(client)
-            self.assertEqual(response.status_code, 200)
-            session_id = client.cookies.get("microgreen_session")
-            self.assertNotEqual(session_id, "fixed-attacker-chosen-value")
-            self.assertTrue(response.json()["authenticated"])
-            self.assertFalse(response.json()["can_control"])
+        with self.assertLogs("main", level="INFO") as logs:
+            with allow_dummy_password(manager), test_client() as client:
+                client.cookies.set("microgreen_session", "fixed-attacker-chosen-value", domain="api.example.invalid", path="/")
+                response = submit_login(client)
+                self.assertEqual(response.status_code, 200)
+                session_id = client.cookies.get("microgreen_session")
+                self.assertNotEqual(session_id, "fixed-attacker-chosen-value")
+                self.assertTrue(response.json()["authenticated"])
+                self.assertFalse(response.json()["can_control"])
 
-            session_response = client.get("/auth/session")
-            self.assertEqual(session_response.status_code, 200)
-            self.assertEqual(client.get("/sensors").status_code, 200)
+                session_response = client.get("/auth/session")
+                self.assertEqual(session_response.status_code, 200)
+                self.assertEqual(client.get("/sensors").status_code, 200)
 
-            csrf = session_response.json()["csrf_token"]
-            no_csrf = client.post("/auth/logout", headers={"Origin": ORIGIN})
-            self.assertEqual(no_csrf.status_code, 403)
-            logout = client.post("/auth/logout", headers={"Origin": ORIGIN, "X-CSRF-Token": csrf})
-            self.assertEqual(logout.status_code, 200)
-            self.assertEqual(client.get("/auth/session").status_code, 401)
+                csrf = session_response.json()["csrf_token"]
+                no_csrf = client.post("/auth/logout", headers={"Origin": ORIGIN})
+                self.assertEqual(no_csrf.status_code, 403)
+                logout = client.post("/auth/logout", headers={"Origin": ORIGIN, "X-CSRF-Token": csrf})
+                self.assertEqual(logout.status_code, 200)
+                self.assertEqual(client.get("/auth/session").status_code, 401)
+        self.assertTrue(any("auth_login_succeeded stage=session_created" in entry for entry in logs.output))
+        self.assertNotIn("correct-dummy-password", "\n".join(logs.output))
 
     def test_public_session_cookies_are_secure_httponly_and_strict(self):
         manager = app.state.auth_manager

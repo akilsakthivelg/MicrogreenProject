@@ -84,9 +84,14 @@ document.getElementById("loginForm").addEventListener("submit", async event => {
         passwordInput.value = "";
         if (!response.ok) {
             csrfToken = null;
+            const errorBody = await response.json().catch(() => ({}));
             message.textContent = response.status === 429
                 ? "Too many attempts. Wait before trying again."
-                : "Sign in failed. Check your username and password.";
+                : response.status === 401
+                    ? "Sign in failed. Check your username and password."
+                    : response.status === 403
+                        ? errorBody.detail || "A sign-in security check rejected the request."
+                        : "The sign-in request could not be processed.";
             return;
         }
         const session = await response.json();
