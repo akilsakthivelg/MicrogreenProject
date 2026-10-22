@@ -131,7 +131,7 @@ The repository is structured so a Railway service can build from the repository 
 1. Set the service **Root Directory** to `/` so both `backend/` and `frontend/` are available to the build and runtime.
 2. Leave the custom build command empty so Railpack detects the root `requirements.txt` and installs the Python runtime and dependencies from it. This root file is the canonical runtime dependency list; `backend/requirements.txt` includes it for backend-local installs.
 3. Set the start command to `cd backend && uvicorn main:app --host 0.0.0.0 --port $PORT`.
-4. Set the health check path to `/health` and configure `CORS_ORIGINS` with the exact HTTPS dashboard origin shown by Railway. Keep database, MQTT ingestion, scheduler, and device-command flags disabled for the initial web-only deployment.
+4. Set the health check path to `/health`. The app adds the HTTPS origin from Railway's runtime-provided `RAILWAY_PUBLIC_DOMAIN` to its origin allowlist for same-origin dashboard requests. Set `CORS_ORIGINS` only for any additional, separately hosted frontend origins. Keep database, MQTT ingestion, scheduler, and device-command flags disabled for the initial web-only deployment.
 5. Configure a unique dashboard username, an accepted Argon2id password hash, and other required secrets through Railway's variable/secret settings. Do not add `.env` or secret values to Git.
 6. Use one backend instance until sessions are moved to shared storage. Configure private persistent camera storage before relying on uploaded images; local disk may be ephemeral.
 

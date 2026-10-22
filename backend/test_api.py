@@ -24,6 +24,7 @@ from fastapi.testclient import TestClient
 from auth import LoginThrottle
 from camera_auth import CameraUploadAuthenticator
 from camera_storage import LocalCameraStorage
+from config import load_settings
 from main import app
 from scheduler import scheduler as camera_scheduler, start_scheduler as scheduler_start
 
@@ -210,6 +211,44 @@ class AuthenticationApiTests(unittest.TestCase):
         self.assertIn("stage=csrf_check", entries)
         self.assertIn("stage=origin_check", entries)
         self.assertNotIn("incorrect-dummy-csrf", entries)
+
+    def test_railway_same_origin_login_is_allowed_but_untrusted_origin_is_rejected(self):
+        previous_settings = app.state.settings
+        railway_domain = "greenhouse.example.invalid"
+        railway_origin = f"https://{railway_domain}"
+        test_settings = dict(os.environ)
+        test_settings.update({
+            "PUBLIC_DEPLOYMENT": "true",
+            "CORS_ORIGINS": "",
+            "RAILWAY_PUBLIC_DOMAIN": railway_domain,
+        })
+        app.state.settings = load_settings(test_settings)
+        try:
+            with allow_dummy_password(app.state.auth_manager), test_client(base_url=railway_origin) as client:
+                csrf_response = client.get("/auth/csrf", headers={"Origin": railway_origin})
+                self.assertEqual(csrf_response.status_code, 200)
+                csrf = csrf_response.json()["csrf_token"]
+                accepted = client.post(
+                    "/auth/login",
+                    json={"username": "dashboard-admin", "password": "correct-dummy-password"},
+                    headers={"Origin": railway_origin, "X-CSRF-Token": csrf},
+                )
+                self.assertEqual(accepted.status_code, 200)
+
+                # A valid authenticated session must not make a different Origin trusted.
+                csrf = client.get("/auth/session").json()["csrf_token"]
+                rejected = client.post(
+                    "/auth/logout",
+                    headers={
+                        "Origin": "https://attacker.example.invalid",
+                        "X-CSRF-Token": csrf,
+                    },
+                )
+                self.assertEqual(rejected.status_code, 403)
+                self.assertEqual(rejected.json()["detail"], "Request origin is not allowed")
+                self.assertEqual(client.get("/auth/session").status_code, 200)
+        finally:
+            app.state.settings = previous_settings
 
     def test_malformed_login_content_type_is_422_not_authentication_403(self):
         with self.assertLogs("main", level="WARNING") as logs, test_client() as client:

@@ -41,7 +41,7 @@ class ConfigLoadingTests(unittest.TestCase):
         ))
         self.assertTrue(settings["public_deployment"])
         self.assertEqual(settings["auth_cookie_samesite"], "strict")
-        with self.assertRaisesRegex(RuntimeError, "CORS_ORIGINS"):
+        with self.assertRaisesRegex(RuntimeError, "CORS_ORIGINS or provide RAILWAY_PUBLIC_DOMAIN"):
             load_settings(private_settings(PUBLIC_DEPLOYMENT="true", CORS_ORIGINS=""))
         with self.assertRaisesRegex(RuntimeError, "ENABLE_SCHEDULER"):
             load_settings(private_settings(PUBLIC_DEPLOYMENT="true", ENABLE_SCHEDULER="true"))
@@ -49,6 +49,34 @@ class ConfigLoadingTests(unittest.TestCase):
             load_settings(private_settings(AUTH_PASSWORD_HASH=TEST_HASH.replace("m=65536,t=3", "m=8192,t=1")))
         with self.assertRaisesRegex(RuntimeError, "only with secure public cookies"):
             load_settings(private_settings(AUTH_COOKIE_SAMESITE="none"))
+
+    def test_railway_public_domain_adds_exact_https_same_origin(self):
+        settings = load_settings(private_settings(
+            PUBLIC_DEPLOYMENT="true",
+            CORS_ORIGINS="",
+            RAILWAY_PUBLIC_DOMAIN="greenhouse.example.invalid",
+        ))
+        self.assertEqual(settings["cors_origins"], ["https://greenhouse.example.invalid"])
+
+    def test_railway_public_domain_preserves_explicit_frontend_origins(self):
+        settings = load_settings(private_settings(
+            PUBLIC_DEPLOYMENT="true",
+            CORS_ORIGINS="https://dashboard.example.invalid",
+            RAILWAY_PUBLIC_DOMAIN="greenhouse.example.invalid",
+        ))
+        self.assertEqual(settings["cors_origins"], [
+            "https://dashboard.example.invalid",
+            "https://greenhouse.example.invalid",
+        ])
+
+    def test_railway_public_domain_rejects_url_syntax(self):
+        for value in (
+            "https://greenhouse.example.invalid",
+            "greenhouse.example.invalid/path",
+            "user@greenhouse.example.invalid",
+        ):
+            with self.subTest(value=value), self.assertRaisesRegex(RuntimeError, "RAILWAY_PUBLIC_DOMAIN"):
+                load_settings(private_settings(PUBLIC_DEPLOYMENT="true", RAILWAY_PUBLIC_DOMAIN=value))
 
     def test_enabled_mqtt_reports_missing_names_without_values(self):
         with self.assertRaisesRegex(RuntimeError, "MQTT_HOST, MQTT_PORT"):

@@ -125,6 +125,28 @@ def load_settings(environ: Mapping[str, str] | None = None) -> dict:
     if "*" in cors_origins:
         raise RuntimeError("CORS_ORIGINS must list explicit origins; wildcard is not allowed.")
 
+    railway_public_domain = source.get("RAILWAY_PUBLIC_DOMAIN", "").strip()
+    if railway_public_domain:
+        try:
+            railway_host = urlsplit("https://" + railway_public_domain)
+            valid_railway_domain = (
+                railway_host.hostname is not None
+                and railway_host.netloc == railway_public_domain
+                and railway_host.port is None
+                and not railway_host.path
+                and not railway_host.query
+                and not railway_host.fragment
+                and not railway_host.username
+                and not railway_host.password
+            )
+        except ValueError:
+            valid_railway_domain = False
+        if not valid_railway_domain:
+            raise RuntimeError("RAILWAY_PUBLIC_DOMAIN must contain only the Railway public hostname.")
+        railway_origin = "https://" + railway_host.hostname
+        if railway_origin not in cors_origins:
+            cors_origins.append(railway_origin)
+
     try:
         upload_max_bytes = int(source.get("CAMERA_UPLOAD_MAX_BYTES", "5242880"))
     except ValueError as exc:
@@ -149,7 +171,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> dict:
     if public_deployment and enable_scheduler:
         raise RuntimeError("ENABLE_SCHEDULER is disabled in public deployment mode.")
     if public_deployment and not cors_origins:
-        raise RuntimeError("CORS_ORIGINS must contain the dashboard origin in public deployment mode.")
+        raise RuntimeError("Set CORS_ORIGINS or provide RAILWAY_PUBLIC_DOMAIN in public deployment mode.")
 
     settings = {
         "enable_database": enable_database,
