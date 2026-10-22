@@ -99,6 +99,8 @@ def load_settings(environ: Mapping[str, str] | None = None) -> dict:
     """Load non-secret settings and validate only enabled integrations."""
     source = os.environ if environ is None else environ
     enable_database = _bool_value(source, "ENABLE_DATABASE", False)
+    enable_supabase_sensor_history = _bool_value(source, "ENABLE_SUPABASE_SENSOR_HISTORY", False)
+    enable_supabase_command_history = _bool_value(source, "ENABLE_SUPABASE_COMMAND_HISTORY", False)
     enable_mqtt = _bool_value(source, "ENABLE_MQTT_INGESTION", False)
     enable_scheduler = _bool_value(source, "ENABLE_SCHEDULER", False)
     enable_commands = _bool_value(source, "ENABLE_DEVICE_COMMANDS", False)
@@ -192,8 +194,10 @@ def load_settings(environ: Mapping[str, str] | None = None) -> dict:
     camera_upload_rate_window = _bounded_int(source, "CAMERA_UPLOAD_RATE_WINDOW_SECONDS", 60, 10, 3600)
     camera_capture_timeout = _bounded_int(source, "CAMERA_CAPTURE_TIMEOUT_SECONDS", 120, 10, 900)
 
-    if enable_commands and (not enable_mqtt or not enable_database):
-        raise RuntimeError("ENABLE_DEVICE_COMMANDS requires ENABLE_MQTT_INGESTION and ENABLE_DATABASE.")
+    if enable_commands and (not enable_mqtt or not (enable_database or enable_supabase_command_history)):
+        raise RuntimeError(
+            "ENABLE_DEVICE_COMMANDS requires ENABLE_MQTT_INGESTION and a configured command-history database."
+        )
     if enable_scheduler and (not enable_commands or not enable_mqtt):
         raise RuntimeError("ENABLE_SCHEDULER requires ENABLE_DEVICE_COMMANDS and ENABLE_MQTT_INGESTION.")
     if enable_commands and auth_role != "admin":
@@ -208,6 +212,8 @@ def load_settings(environ: Mapping[str, str] | None = None) -> dict:
 
     settings = {
         "enable_database": enable_database,
+        "enable_supabase_sensor_history": enable_supabase_sensor_history,
+        "enable_supabase_command_history": enable_supabase_command_history,
         "enable_mqtt_ingestion": enable_mqtt,
         "enable_scheduler": enable_scheduler,
         "enable_device_commands": enable_commands,
@@ -322,6 +328,12 @@ def load_settings(environ: Mapping[str, str] | None = None) -> dict:
             "bucket": storage_bucket,
             "timeout_seconds": _bounded_int(source, "SUPABASE_TIMEOUT_SECONDS", 10, 2, 30),
         }
+    if enable_supabase_sensor_history and storage_backend != "supabase":
+        raise RuntimeError("ENABLE_SUPABASE_SENSOR_HISTORY requires CAMERA_STORAGE_BACKEND=supabase.")
+    if enable_supabase_sensor_history and not enable_mqtt:
+        raise RuntimeError("ENABLE_SUPABASE_SENSOR_HISTORY requires ENABLE_MQTT_INGESTION=true.")
+    if enable_supabase_command_history and storage_backend != "supabase":
+        raise RuntimeError("ENABLE_SUPABASE_COMMAND_HISTORY requires CAMERA_STORAGE_BACKEND=supabase.")
     if enable_database:
         settings["mysql"] = get_mysql_config(source)
         if public_deployment:

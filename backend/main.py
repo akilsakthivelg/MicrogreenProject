@@ -20,6 +20,8 @@ from camera_auth import CameraUploadAuthenticator
 from config import load_backend_env, load_settings
 from camera_storage import create_camera_storage
 from camera_metadata import capture_metadata, create_capture_repository
+from sensor_history import create_sensor_history
+from supabase_command_history import create_command_history
 from database import (
     get_command_history,
     get_device_history,
@@ -59,6 +61,8 @@ app.state.settings = SETTINGS
 app.state.test_mode = False
 app.state.camera_storage = create_camera_storage(SETTINGS)
 app.state.camera_metadata = create_capture_repository(SETTINGS)
+app.state.sensor_history = create_sensor_history(SETTINGS)
+app.state.command_history = create_command_history(SETTINGS)
 app.state.camera_upload_auth = CameraUploadAuthenticator(
     token=SETTINGS["camera_upload_token"],
     max_attempts=SETTINGS["camera_upload_max_attempts"],
@@ -334,7 +338,9 @@ def command(request: CommandRequest, http_request: Request):
     if request.duration is not None and request.duration <= 0:
         raise HTTPException(status_code=400, detail="Duration must be greater than 0")
     command_data = send_command(request.device, request.action, request.duration)
-    if settings["enable_database"]:
+    if settings.get("enable_supabase_command_history"):
+        http_request.app.state.command_history.save(request.device, request.action, request.duration, "manual")
+    elif settings["enable_database"]:
         save_command(request.device, request.action, request.duration, "manual")
     return {"success": True, "message": "Command sent successfully", "command": command_data}
 
@@ -343,6 +349,8 @@ def command(request: CommandRequest, http_request: Request):
 def sensor_history(limit: int = 100):
     if not 1 <= limit <= 1000:
         raise HTTPException(status_code=400, detail="Limit must be between 1 and 1000")
+    if app.state.settings.get("enable_supabase_sensor_history"):
+        return app.state.sensor_history.recent(limit)
     if not app.state.settings["enable_database"]:
         return []
     return get_sensor_history(limit)
@@ -361,6 +369,8 @@ def device_history(limit: int = 100):
 def command_history(limit: int = 100):
     if not 1 <= limit <= 1000:
         raise HTTPException(status_code=400, detail="Limit must be between 1 and 1000")
+    if app.state.settings.get("enable_supabase_command_history"):
+        return app.state.command_history.recent(limit)
     if not app.state.settings["enable_database"]:
         return []
     return get_command_history(limit)

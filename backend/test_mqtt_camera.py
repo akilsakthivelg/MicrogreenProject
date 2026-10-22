@@ -78,6 +78,26 @@ class CameraMqttTests(unittest.TestCase):
             mqtt_client.on_message(None, None, Message())
         self.assertEqual(capture_registry.get(request["request_id"])["status"], "capturing")
 
+    def test_sensor_message_persists_to_supabase_when_feature_is_enabled(self):
+        class Message:
+            topic = "microgreen/box1/sensors"
+            payload = json.dumps({"temperature": 22.0, "humidity": 54.0, "moisture": 40.0}).encode()
+
+        settings = {
+            "enable_database": False,
+            "enable_supabase_sensor_history": True,
+            "supabase": {
+                "url": "https://dummy-project.supabase.co",
+                "service_role_key": "dummy-key",
+                "timeout_seconds": 5,
+            },
+        }
+        with patch.object(mqtt_client, "load_settings", return_value=settings), patch.object(
+            mqtt_client, "update_sensors"
+        ), patch.object(mqtt_client.SupabaseSensorHistory, "save") as save:
+            mqtt_client.on_message(None, None, Message())
+        save.assert_called_once_with(22.0, 54.0, 40.0)
+
 
 if __name__ == "__main__":
     unittest.main()

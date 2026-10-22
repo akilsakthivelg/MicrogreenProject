@@ -10,6 +10,7 @@ from config import load_backend_env, load_settings
 from camera_capture import capture_registry, normalize_request_id
 from state_manager import update_sensors, update_status
 from database import save_sensor_data, save_device_status
+from sensor_history import SupabaseSensorHistory
 
 
 TOPIC_COMMANDS = "microgreen/box1/commands"
@@ -40,7 +41,14 @@ def on_message(client_instance, userdata, msg):
             capture_registry.handle_status(payload)
         elif msg.topic == TOPIC_SENSORS:
             update_sensors(payload)
-            if settings["enable_database"]:
+            if settings.get("enable_supabase_sensor_history"):
+                try:
+                    SupabaseSensorHistory(settings["supabase"]).save(
+                        payload.get("temperature"), payload.get("humidity"), payload.get("moisture")
+                    )
+                except RuntimeError:
+                    print("Failed to save sensor history to Supabase.")
+            elif settings["enable_database"]:
                 save_sensor_data(payload.get("temperature"), payload.get("humidity"), payload.get("moisture"))
         elif msg.topic == TOPIC_STATUS:
             update_status(payload)

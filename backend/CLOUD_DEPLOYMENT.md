@@ -4,7 +4,7 @@ This stage prepares configuration and safety boundaries; it does not make the ap
 
 ## Safe defaults
 
-- `ENABLE_DATABASE`, `ENABLE_MQTT_INGESTION`, `ENABLE_SCHEDULER`, and `ENABLE_DEVICE_COMMANDS` default to `false`.
+- `ENABLE_DATABASE`, `ENABLE_MQTT_INGESTION`, `ENABLE_SUPABASE_SENSOR_HISTORY`, `ENABLE_SUPABASE_COMMAND_HISTORY`, `ENABLE_SCHEDULER`, and `ENABLE_DEVICE_COMMANDS` default to `false`.
 - `PUBLIC_DEPLOYMENT` defaults to `true`. Health is minimal; data routes require dashboard authentication, and camera uploads require the separate camera token.
 - Scheduler startup is opt-in and also requires device commands and MQTT ingestion. The existing one-minute interval is unchanged.
 - Device commands are rejected before MQTT publishing and command-history writes unless explicitly enabled. The standalone command publisher no longer connects or sends a hardcoded test command when imported or run without the flag.
@@ -12,7 +12,7 @@ This stage prepares configuration and safety boundaries; it does not make the ap
 - Camera uploads have a configurable size cap and must begin and end with JPEG markers. Upload responses contain no filesystem path.
 - Camera storage must be selected explicitly with `CAMERA_STORAGE_BACKEND=local|s3|r2|supabase`. Local storage is for development only; cloud objects remain private and are read through the authenticated backend. No public URLs or ACLs are created.
 - All data routes except the device-authenticated `POST /camera/upload` and minimal `GET /health` require a valid dashboard session. Public startup fails unless an Argon2id password hash and exact dashboard origin are configured.
-- Device authorization is separate: commands require an authenticated `admin` role and `ENABLE_DEVICE_COMMANDS=true`, plus the already-required MQTT/database settings. The flag remains `false` by default. Public scheduler startup is rejected.
+- Device authorization is separate: commands require an authenticated `admin` role and `ENABLE_DEVICE_COMMANDS=true`, plus MQTT ingestion and a configured command-history database. The flag remains `false` by default. Public scheduler startup is rejected.
 - Login uses Argon2id password verification, short-lived opaque server-side sessions, HttpOnly/Secure/SameSite cookies in public mode, CSRF tokens, exact-origin checks, and per-client login throttling.
 
 ## Configuration
@@ -41,7 +41,7 @@ Uploads use multipart JPEG field `file`; an optional `request_id` text field ass
 
 The ESP32-CAM firmware source is not present in this repository, so its current upload implementation could not be verified or changed. Before use, update its HTTP uploader to send `X-Camera-Upload-Token` and use HTTPS with CA certificate verification for the backend hostname. Never use `setInsecure()` in a production firmware build. Any token embedded in device firmware can potentially be extracted; scope it to camera upload only and be ready to revoke and replace it. Do not place it in a URL, frontend code, source control, or logs.
 
-The configured `AUTH_ROLE` is `viewer` by default. Device commands additionally require the separate `ENABLE_DEVICE_COMMANDS=true` flag and the `admin` role. Enabling this flag also requires MQTT ingestion and database configuration; it does not enable the scheduler. The scheduler remains disabled by default and cannot be enabled in public mode.
+The configured `AUTH_ROLE` is `viewer` by default. Device commands additionally require the separate `ENABLE_DEVICE_COMMANDS=true` flag and the `admin` role. Enabling this flag also requires MQTT ingestion and command-history storage in MySQL or Supabase; it does not enable the scheduler. The scheduler remains disabled by default and cannot be enabled in public mode.
 
 Sessions are process-local and are invalidated when the backend restarts. Run a single backend worker until a shared session store is implemented; multi-worker and multi-instance deployments need a shared session backend. Configure trusted proxy/client-IP handling and edge rate limits before relying on application login throttling alone.
 
@@ -68,6 +68,16 @@ The local adapter remains available only when explicitly selected and is not per
 The existing Cloudflare R2 adapter remains supported for deployments already configured with `CAMERA_STORAGE_BACKEND=r2`; new persistent camera setup in this guide uses Supabase. Do not remove old R2 environment settings until the Supabase migration and image history have been verified.
 
 Keep the Supabase bucket private and do not create public policies. Only the backend's service role reads/writes objects; camera uploads require `CAMERA_UPLOAD_TOKEN`, and image retrieval first resolves a stored metadata row and remains protected by dashboard session authentication. Keep `SUPABASE_SERVICE_ROLE_KEY` in the hosting secret manager and rotate it if exposed. Set `SUPABASE_TIMEOUT_SECONDS` to a bounded request timeout (default 10 seconds).
+
+## Supabase sensor history
+
+To store MQTT sensor readings in Supabase, keep `CAMERA_STORAGE_BACKEND=supabase` and configure the existing `SUPABASE_URL` and server-only `SUPABASE_SERVICE_ROLE_KEY`. Manually apply `migrations/003_sensor_history_supabase.sql` in the Supabase SQL Editor, then set `ENABLE_MQTT_INGESTION=true` and `ENABLE_SUPABASE_SENSOR_HISTORY=true`. The sensor-history flag defaults off and requires MQTT ingestion plus Supabase configuration. It does not enable scheduler or device commands. `/history/sensors` retains its existing API default; the dashboard explicitly requests the latest 10. The migration keeps the table private under RLS and grants access only to `service_role`. Verify records arrive and the dashboard displays them before considering device control.
+
+## Device commands remain a separate step
+
+The `migrations/004_command_history_supabase.sql` migration creates a private command-history table; apply it manually before enabling `ENABLE_SUPABASE_COMMAND_HISTORY=true`. It uses the existing Supabase service-role configuration and does not enable device commands. `/history/commands` then reads the recent command records, and accepted dashboard command requests are recorded there. These rows indicate a command request was published by the backend; they are not proof that a physical device completed it.
+
+Do not enable `ENABLE_DEVICE_COMMANDS` as part of history setup. Commands publish MQTT messages to physical devices and require MQTT ingestion, an authenticated admin role, and command-history storage (MySQL or the Supabase command-history flag). Before enabling them, separately verify authorization, inspect the target firmware's handling, and approve a controlled hardware test. Scheduler startup remains disabled.
 
 ## Blockers before public deployment
 
