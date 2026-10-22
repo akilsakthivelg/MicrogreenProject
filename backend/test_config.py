@@ -41,7 +41,7 @@ class ConfigLoadingTests(unittest.TestCase):
         ))
         self.assertTrue(settings["public_deployment"])
         self.assertEqual(settings["auth_cookie_samesite"], "strict")
-        with self.assertRaisesRegex(RuntimeError, "CORS_ORIGINS or provide RAILWAY_PUBLIC_DOMAIN"):
+        with self.assertRaisesRegex(RuntimeError, "CORS_ORIGINS or provide RAILWAY_PUBLIC_DOMAIN or RENDER_EXTERNAL_HOSTNAME"):
             load_settings(private_settings(PUBLIC_DEPLOYMENT="true", CORS_ORIGINS=""))
         with self.assertRaisesRegex(RuntimeError, "ENABLE_SCHEDULER"):
             load_settings(private_settings(PUBLIC_DEPLOYMENT="true", ENABLE_SCHEDULER="true"))
@@ -77,6 +77,43 @@ class ConfigLoadingTests(unittest.TestCase):
         ):
             with self.subTest(value=value), self.assertRaisesRegex(RuntimeError, "RAILWAY_PUBLIC_DOMAIN"):
                 load_settings(private_settings(PUBLIC_DEPLOYMENT="true", RAILWAY_PUBLIC_DOMAIN=value))
+
+    def test_render_hostname_adds_https_origin_and_allows_web_only_public_mode(self):
+        settings = load_settings(private_settings(
+            PUBLIC_DEPLOYMENT="true",
+            CORS_ORIGINS="",
+            RENDER_EXTERNAL_HOSTNAME="greenhouse.onrender.com",
+        ))
+        self.assertEqual(settings["cors_origins"], ["https://greenhouse.onrender.com"])
+        self.assertFalse(settings["enable_database"])
+        self.assertFalse(settings["enable_mqtt_ingestion"])
+        self.assertFalse(settings["enable_scheduler"])
+        self.assertFalse(settings["enable_device_commands"])
+
+    def test_render_hostname_does_not_duplicate_an_explicit_origin(self):
+        settings = load_settings(private_settings(
+            PUBLIC_DEPLOYMENT="true",
+            CORS_ORIGINS="https://greenhouse.onrender.com",
+            RENDER_EXTERNAL_HOSTNAME="greenhouse.onrender.com",
+        ))
+        self.assertEqual(settings["cors_origins"], ["https://greenhouse.onrender.com"])
+
+    def test_render_hostname_rejects_scheme_port_path_query_fragment_and_credentials(self):
+        malformed_values = (
+            "https://greenhouse.onrender.com",
+            "greenhouse.onrender.com:443",
+            "greenhouse.onrender.com/path",
+            "greenhouse.onrender.com?x=y",
+            "greenhouse.onrender.com#fragment",
+            "user@greenhouse.onrender.com",
+            "bad host.onrender.com",
+            "_bad.onrender.com",
+            "-bad.onrender.com",
+            "bad..onrender.com",
+        )
+        for value in malformed_values:
+            with self.subTest(value=value), self.assertRaisesRegex(RuntimeError, "RENDER_EXTERNAL_HOSTNAME"):
+                load_settings(private_settings(PUBLIC_DEPLOYMENT="true", RENDER_EXTERNAL_HOSTNAME=value))
 
     def test_enabled_mqtt_reports_missing_names_without_values(self):
         with self.assertRaisesRegex(RuntimeError, "MQTT_HOST, MQTT_PORT"):

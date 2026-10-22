@@ -126,6 +126,8 @@ For split frontend/backend development, the static files may still be hosted sep
 
 ## Railway deployment preparation
 
+For a first Render Free web-only deployment, see [`DEPLOYMENT.md`](DEPLOYMENT.md). The guide keeps MQTT ingestion, the scheduler, and device commands disabled.
+
 The repository is structured so a Railway service can build from the repository root and serve both the dashboard and API from one origin. These settings are deployment instructions, not evidence that a Railway deployment has been configured or tested:
 
 1. Set the service **Root Directory** to `/` so both `backend/` and `frontend/` are available to the build and runtime.

@@ -14,6 +14,10 @@ _ARGON2ID_HASH = re.compile(
     r"^\$argon2id\$v=19\$m=(\d+),t=(\d+),p=(\d+)\$[A-Za-z0-9+/]{8,}\$[A-Za-z0-9+/]{16,}$"
 )
 _CAMERA_TOKEN = re.compile(r"^[A-Za-z0-9_-]{43,256}$")
+_DNS_HOSTNAME = re.compile(
+    r"(?=.{1,253}\Z)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)"
+    r"(?:\.(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*\Z"
+)
 
 
 def load_backend_env() -> None:
@@ -147,6 +151,29 @@ def load_settings(environ: Mapping[str, str] | None = None) -> dict:
         if railway_origin not in cors_origins:
             cors_origins.append(railway_origin)
 
+    render_external_hostname = source.get("RENDER_EXTERNAL_HOSTNAME", "").strip()
+    if render_external_hostname:
+        try:
+            render_host = urlsplit("https://" + render_external_hostname)
+            valid_render_hostname = (
+                _DNS_HOSTNAME.fullmatch(render_external_hostname) is not None
+                and render_host.hostname is not None
+                and render_host.netloc == render_external_hostname
+                and render_host.port is None
+                and not render_host.path
+                and not render_host.query
+                and not render_host.fragment
+                and not render_host.username
+                and not render_host.password
+            )
+        except ValueError:
+            valid_render_hostname = False
+        if not valid_render_hostname:
+            raise RuntimeError("RENDER_EXTERNAL_HOSTNAME must contain only the Render public hostname.")
+        render_origin = "https://" + render_host.hostname
+        if render_origin not in cors_origins:
+            cors_origins.append(render_origin)
+
     try:
         upload_max_bytes = int(source.get("CAMERA_UPLOAD_MAX_BYTES", "5242880"))
     except ValueError as exc:
@@ -171,7 +198,10 @@ def load_settings(environ: Mapping[str, str] | None = None) -> dict:
     if public_deployment and enable_scheduler:
         raise RuntimeError("ENABLE_SCHEDULER is disabled in public deployment mode.")
     if public_deployment and not cors_origins:
-        raise RuntimeError("Set CORS_ORIGINS or provide RAILWAY_PUBLIC_DOMAIN in public deployment mode.")
+        raise RuntimeError(
+            "Set CORS_ORIGINS or provide RAILWAY_PUBLIC_DOMAIN or RENDER_EXTERNAL_HOSTNAME "
+            "in public deployment mode."
+        )
 
     settings = {
         "enable_database": enable_database,
