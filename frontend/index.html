@@ -74,9 +74,19 @@
 
         <section class="camera-section">
 
-    <h2>Latest Camera Image</h2>
+    <div class="section-header">
+        <h2>Camera</h2>
+        <span>Latest capture and gallery</span>
+    </div>
+
+    <div class="camera-actions">
+        <button id="cameraCaptureButton" type="button">Capture now</button>
+        <p id="cameraCaptureStatus" role="status" aria-live="polite">Manual capture is ready.</p>
+    </div>
 
     <div class="camera-card">
+
+        <h3>Latest image</h3>
 
         <img
             id="latestCameraImage"
@@ -88,6 +98,9 @@
         </p>
 
     </div>
+
+    <h3>Recent captures</h3>
+    <div id="cameraGallery" class="camera-gallery" aria-live="polite"></div>
 
 </section>
 

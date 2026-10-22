@@ -14,6 +14,8 @@ _ARGON2ID_HASH = re.compile(
     r"^\$argon2id\$v=19\$m=(\d+),t=(\d+),p=(\d+)\$[A-Za-z0-9+/]{8,}\$[A-Za-z0-9+/]{16,}$"
 )
 _CAMERA_TOKEN = re.compile(r"^[A-Za-z0-9_-]{43,256}$")
+_R2_ACCOUNT_ID = re.compile(r"^[A-Fa-f0-9]{32}$")
+_SUPABASE_HOST = re.compile(r"^[a-z0-9-]+\.supabase\.co$", re.IGNORECASE)
 _DNS_HOSTNAME = re.compile(
     r"(?=.{1,253}\Z)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)"
     r"(?:\.(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*\Z"
@@ -121,9 +123,9 @@ def load_settings(environ: Mapping[str, str] | None = None) -> dict:
     session_ttl = _bounded_int(source, "AUTH_SESSION_TTL_SECONDS", 28800, 300, 86400)
     login_max_attempts = _bounded_int(source, "AUTH_MAX_LOGIN_ATTEMPTS", 5, 3, 20)
     login_window = _bounded_int(source, "AUTH_LOGIN_WINDOW_SECONDS", 900, 60, 3600)
-    storage_backend = source.get("CAMERA_STORAGE_BACKEND", "local").strip().lower()
-    if storage_backend not in {"local", "s3"}:
-        raise RuntimeError("CAMERA_STORAGE_BACKEND must be either local or s3.")
+    storage_backend = source.get("CAMERA_STORAGE_BACKEND", "").strip().lower()
+    if storage_backend not in {"local", "s3", "r2", "supabase"}:
+        raise RuntimeError("Set CAMERA_STORAGE_BACKEND explicitly to local, s3, r2, or supabase.")
 
     cors_origins = [origin.strip() for origin in source.get("CORS_ORIGINS", "").split(",") if origin.strip()]
     if "*" in cors_origins:
@@ -188,6 +190,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> dict:
         )
     camera_upload_max_attempts = _bounded_int(source, "CAMERA_UPLOAD_MAX_ATTEMPTS", 30, 3, 120)
     camera_upload_rate_window = _bounded_int(source, "CAMERA_UPLOAD_RATE_WINDOW_SECONDS", 60, 10, 3600)
+    camera_capture_timeout = _bounded_int(source, "CAMERA_CAPTURE_TIMEOUT_SECONDS", 120, 10, 900)
 
     if enable_commands and (not enable_mqtt or not enable_database):
         raise RuntimeError("ENABLE_DEVICE_COMMANDS requires ENABLE_MQTT_INGESTION and ENABLE_DATABASE.")
@@ -221,6 +224,8 @@ def load_settings(environ: Mapping[str, str] | None = None) -> dict:
         "camera_upload_token": camera_upload_token,
         "camera_upload_max_attempts": camera_upload_max_attempts,
         "camera_upload_rate_window_seconds": camera_upload_rate_window,
+        "camera_capture_timeout_seconds": camera_capture_timeout,
+        "camera_device_id": source.get("CAMERA_DEVICE_ID", "esp32-cam-1").strip() or "esp32-cam-1",
         "camera_storage_dir": source.get("CAMERA_STORAGE_DIR", "uploads/camera").strip() or "uploads/camera",
         "camera_storage_backend": storage_backend,
     }
@@ -253,6 +258,69 @@ def load_settings(environ: Mapping[str, str] | None = None) -> dict:
             "secret_access_key": secret_key or None,
             "prefix": prefix,
             "force_path_style": _bool_value(source, "S3_FORCE_PATH_STYLE", False),
+        }
+    if storage_backend == "r2":
+        required = _required_values(
+            ("R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET_NAME"),
+            source,
+        )
+        account_id = required["R2_ACCOUNT_ID"]
+        if not _R2_ACCOUNT_ID.fullmatch(account_id):
+            raise RuntimeError("R2_ACCOUNT_ID must be a 32-character hexadecimal Cloudflare account ID.")
+        endpoint_url = source.get("R2_ENDPOINT_URL", "").strip() or f"https://{account_id}.r2.cloudflarestorage.com"
+        try:
+            parsed_endpoint = urlsplit(endpoint_url)
+            valid_endpoint = (
+                parsed_endpoint.scheme == "https" and parsed_endpoint.hostname is not None
+                and parsed_endpoint.port is None and parsed_endpoint.path in {"", "/"}
+                and not parsed_endpoint.query and not parsed_endpoint.fragment
+                and not parsed_endpoint.username and not parsed_endpoint.password
+            )
+        except ValueError:
+            valid_endpoint = False
+        if not valid_endpoint:
+            raise RuntimeError("R2_ENDPOINT_URL must be an HTTPS endpoint without credentials or a path.")
+        prefix = source.get("R2_PREFIX", "camera").strip().strip("/")
+        if any(part in {".", ".."} for part in prefix.split("/")):
+            raise RuntimeError("R2_PREFIX must not contain relative path components.")
+        settings["r2"] = {
+            "bucket": required["R2_BUCKET_NAME"],
+            "region": "auto",
+            "endpoint_url": endpoint_url.rstrip("/"),
+            "access_key_id": required["R2_ACCESS_KEY_ID"],
+            "secret_access_key": required["R2_SECRET_ACCESS_KEY"],
+            "prefix": prefix,
+            "force_path_style": True,
+        }
+    if storage_backend == "supabase":
+        required = _required_values(
+            ("SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY"), source
+        )
+        storage_bucket = source.get("SUPABASE_STORAGE_BUCKET", "microgreen-images").strip()
+        if not storage_bucket or len(storage_bucket) > 100 or not re.fullmatch(r"[A-Za-z0-9_-]+", storage_bucket):
+            raise RuntimeError("SUPABASE_STORAGE_BUCKET must be a valid bucket name.")
+        try:
+            parsed_url = urlsplit(required["SUPABASE_URL"])
+            valid_url = (
+                parsed_url.scheme == "https"
+                and parsed_url.hostname is not None
+                and _SUPABASE_HOST.fullmatch(parsed_url.hostname) is not None
+                and parsed_url.port is None
+                and parsed_url.path in {"", "/"}
+                and not parsed_url.query
+                and not parsed_url.fragment
+                and not parsed_url.username
+                and not parsed_url.password
+            )
+        except ValueError:
+            valid_url = False
+        if not valid_url:
+            raise RuntimeError("SUPABASE_URL must be the HTTPS project URL without credentials or a path.")
+        settings["supabase"] = {
+            "url": required["SUPABASE_URL"].rstrip("/"),
+            "service_role_key": required["SUPABASE_SERVICE_ROLE_KEY"],
+            "bucket": storage_bucket,
+            "timeout_seconds": _bounded_int(source, "SUPABASE_TIMEOUT_SECONDS", 10, 2, 30),
         }
     if enable_database:
         settings["mysql"] = get_mysql_config(source)

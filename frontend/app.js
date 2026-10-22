@@ -2,7 +2,6 @@ const configuredApiUrl = document.querySelector('meta[name="api-base-url"]')?.co
 const API_BASE_URL = (configuredApiUrl || (window.location.protocol === "file:" ? "http://127.0.0.1:8000" : window.location.origin)).replace(/\/$/, "");
 const API_ORIGIN = `${API_BASE_URL}`;
 let csrfToken = null;
-let cameraObjectUrl = null;
 let refreshTimersStarted = false;
 
 async function apiFetch(path, options = {}) {
@@ -39,8 +38,8 @@ function showDashboard(session) {
     loadDashboard();
     if (!refreshTimersStarted) {
         refreshTimersStarted = true;
-        setInterval(() => { loadSensors(); loadStatus(); updateCameraImage(); }, 5000);
-        setInterval(() => { loadSensorHistory(); loadCommandHistory(); }, 15000);
+        setInterval(() => { loadSensors(); loadStatus(); }, 5000);
+        setInterval(() => { loadSensorHistory(); loadCommandHistory(); loadCameraGallery(); }, 15000);
     }
 }
 
@@ -109,8 +108,8 @@ document.getElementById("logoutButton").addEventListener("click", async () => {
     } catch (error) {
         console.error("Sign out failed:", error);
     } finally {
-        if (cameraObjectUrl) URL.revokeObjectURL(cameraObjectUrl);
-        cameraObjectUrl = null;
+        document.getElementById("latestCameraImage").removeAttribute("src");
+        document.getElementById("cameraGallery").replaceChildren();
         showLogin("You have signed out.");
         try { await refreshCsrfToken(); } catch (_) { /* Login will retry on submit. */ }
     }
@@ -219,21 +218,90 @@ async function loadCommandHistory() {
     } catch (error) { console.error("Command history error:", error); }
 }
 
-async function updateCameraImage() {
+async function loadCameraGallery() {
+    const imageElement = document.getElementById("latestCameraImage");
+    const gallery = document.getElementById("cameraGallery");
+    const timestamp = document.getElementById("cameraTimestamp");
     try {
-        const response = await apiFetch("/camera/latest");
-        if (!response.ok) throw new Error("Camera image is unavailable");
-        const image = await response.blob();
-        const imageElement = document.getElementById("latestCameraImage");
-        if (cameraObjectUrl) URL.revokeObjectURL(cameraObjectUrl);
-        cameraObjectUrl = URL.createObjectURL(image);
-        imageElement.src = cameraObjectUrl;
-        document.getElementById("cameraTimestamp").textContent = `Updated ${new Date().toLocaleString()}`;
-    } catch (error) { console.error("Camera image error:", error); }
+        const response = await apiFetch("/camera/history?limit=12");
+        if (!response.ok) throw new Error("Camera gallery is unavailable");
+        const data = await response.json();
+        const captures = Array.isArray(data.images) ? data.images : [];
+        gallery.replaceChildren();
+        if (captures.length === 0) {
+            imageElement.removeAttribute("src");
+            timestamp.textContent = "Waiting for camera image...";
+            const empty = document.createElement("p");
+            empty.textContent = "No captures yet.";
+            gallery.appendChild(empty);
+            return;
+        }
+
+        const apiOrigin = new URL(API_ORIGIN).origin;
+        captures.forEach((capture, index) => {
+            if (typeof capture.url !== "string" || !capture.url.startsWith("/camera/images/")) return;
+            const imageUrl = new URL(capture.url, API_ORIGIN);
+            if (imageUrl.origin !== apiOrigin) return;
+            const capturedAt = formatTimestamp(capture.captured_at);
+            if (index === 0) {
+                imageElement.src = imageUrl.toString();
+                timestamp.textContent = `Captured ${capturedAt}`;
+            }
+            const figure = document.createElement("figure");
+            const thumbnail = document.createElement("img");
+            thumbnail.src = imageUrl.toString();
+            thumbnail.alt = `Microgreen camera capture from ${capturedAt}`;
+            const caption = document.createElement("figcaption");
+            caption.textContent = capturedAt;
+            figure.append(thumbnail, caption);
+            gallery.appendChild(figure);
+        });
+    } catch (error) {
+        timestamp.textContent = "Camera gallery is temporarily unavailable.";
+        console.error("Camera gallery request failed.");
+    }
 }
 
+async function pollCameraCapture(requestId, timeoutSeconds) {
+    const deadline = Date.now() + timeoutSeconds * 1000 + 5000;
+    while (Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 2000));
+        const response = await apiFetch(`/camera/captures/${encodeURIComponent(requestId)}`);
+        if (!response.ok) throw new Error("Could not check the camera request status.");
+        const capture = await response.json();
+        if (capture.status === "capturing") {
+            document.getElementById("cameraCaptureStatus").textContent = "Camera is capturing the image...";
+        } else if (capture.status === "uploaded") {
+            document.getElementById("cameraCaptureStatus").textContent = "Image uploaded successfully.";
+            await loadCameraGallery();
+            return;
+        } else if (capture.status === "failed") {
+            throw new Error(capture.error || "The camera capture failed.");
+        }
+    }
+    throw new Error("The camera did not confirm an image upload before the timeout.");
+}
+
+document.getElementById("cameraCaptureButton").addEventListener("click", async () => {
+    const button = document.getElementById("cameraCaptureButton");
+    const status = document.getElementById("cameraCaptureStatus");
+    button.disabled = true;
+    status.textContent = "Sending camera request...";
+    try {
+        const response = await apiFetch("/camera/capture", { method: "POST" });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.detail || "Camera capture could not be requested.");
+        status.textContent = "Capture request is pending; waiting for the image upload...";
+        await pollCameraCapture(payload.request_id, payload.timeout_seconds || 120);
+    } catch (error) {
+        status.textContent = error.message || "Camera capture failed.";
+    } finally {
+        button.disabled = false;
+    }
+});
+
 async function loadDashboard() {
-    await Promise.all([loadSensors(), loadStatus(), loadSensorHistory(), loadCommandHistory(), updateCameraImage()]);
+    await Promise.all([loadSensors(), loadStatus(), loadSensorHistory(), loadCommandHistory(), loadCameraGallery()]);
 }
 
 loadSession();

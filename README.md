@@ -16,7 +16,7 @@ The intended system connects environmental sensing and device status to a dashbo
 - An HTML, CSS, and JavaScript dashboard served by FastAPI at `/`, `/style.css`, and `/app.js`. The login page and assets are public; application data and API routes remain protected.
 - MQTT and MySQL client modules with environment-based configuration.
 - A versioned initial MySQL schema migration. It has **not** been applied automatically.
-- Camera upload authentication, upload validation, and local and S3-compatible storage adapters. Cloud storage is not configured here.
+- Authenticated camera capture/status APIs, a recent-image gallery, upload validation, private Supabase Storage with persistent PostgreSQL metadata, and local/S3-compatible development adapters.
 - Markdown crop, cultivation, safety, and evidence knowledge documents.
 - Optional RAG modules and Muse API example scripts, with separate dependencies.
 - Offline backend test modules. Their presence is not a claim that hardware or cloud integration has been tested.
@@ -58,7 +58,7 @@ This shows the intended system boundaries, not a claim that every connection has
 | History database | MySQL Connector/Python and SQL migration |
 | Dashboard | HTML, CSS, JavaScript |
 | Authentication | Session-based components and Argon2id password-hash validation |
-| Camera storage | Local adapter and optional S3-compatible adapter |
+| Camera storage | Private Supabase Storage and persistent capture metadata (manual SQL setup required); local/S3-compatible adapters also remain |
 | Optional RAG | OpenAI-compatible client, ChromaDB, Markdown knowledge files |
 | Tests | Python `unittest` modules |
 
@@ -175,10 +175,10 @@ The example scripts use `MODEL_API_KEY` and `META_BASE_URL` from local environme
 From `backend/`, the documented offline test command is:
 
 ```powershell
-python -m unittest test_config test_api test_schema test_camera_storage test_auth
+python -m unittest test_config test_api test_schema test_camera_storage test_camera_capture test_mqtt_camera test_supabase_camera test_auth
 ```
 
-This README update did not run the tests. A test run does not establish MQTT, MySQL, cloud storage, camera firmware, or physical-device behavior.
+These tests use dummy configuration and mocked service adapters; they do not contact MQTT, MySQL, Supabase, or hardware. Passing offline tests does not establish cloud configuration or camera-firmware behavior.
 
 ## Security and deployment notes
 
@@ -186,7 +186,7 @@ This README update did not run the tests. A test run does not establish MQTT, My
 - Use a unique high-entropy camera-upload token; firmware-embedded tokens may be extracted and must be revocable.
 - Keep the object-storage bucket private. Image retrieval is served through the authenticated backend.
 - Before public hosting, configure HTTPS and verify the camera firmware validates the backend certificate. Firmware is not present here, so its TLS behavior cannot be assessed from this repository.
-- The migration at `backend/migrations/001_initial_history_schema.sql` has not been applied. Review it and confirm the target database before using it.
+- The migrations at `backend/migrations/001_initial_history_schema.sql` and `backend/migrations/002_camera_captures.sql` are manual and have not been applied. Review each against its target database before using it.
 - Device commands and scheduler startup are not enabled by default. Do not enable them until hardware behavior has been reviewed and tested separately.
 - Review [`backend/CLOUD_DEPLOYMENT.md`](backend/CLOUD_DEPLOYMENT.md) for the remaining cloud-hosting requirements.
 

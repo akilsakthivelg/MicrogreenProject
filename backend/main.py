@@ -2,6 +2,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 import hashlib
 import logging
+import math
+import re
 import uuid
 
 from fastapi import FastAPI, HTTPException, Request
@@ -10,18 +12,21 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 from starlette.datastructures import UploadFile as StarletteUploadFile
+from starlette.concurrency import run_in_threadpool
 
 from auth import AuthDependencyUnavailable, AuthManager
+from camera_capture import capture_registry, normalize_request_id
 from camera_auth import CameraUploadAuthenticator
 from config import load_backend_env, load_settings
 from camera_storage import create_camera_storage
+from camera_metadata import capture_metadata, create_capture_repository
 from database import (
     get_command_history,
     get_device_history,
     get_sensor_history,
     save_command,
 )
-from mqtt_client import send_command, start_mqtt, stop_mqtt
+from mqtt_client import send_camera_capture, send_command, start_mqtt, stop_mqtt
 from scheduler import start_scheduler, stop_scheduler
 from state_manager import get_sensors, get_status
 
@@ -53,11 +58,13 @@ app = FastAPI(
 app.state.settings = SETTINGS
 app.state.test_mode = False
 app.state.camera_storage = create_camera_storage(SETTINGS)
+app.state.camera_metadata = create_capture_repository(SETTINGS)
 app.state.camera_upload_auth = CameraUploadAuthenticator(
     token=SETTINGS["camera_upload_token"],
     max_attempts=SETTINGS["camera_upload_max_attempts"],
     window_seconds=SETTINGS["camera_upload_rate_window_seconds"],
 )
+capture_registry.timeout_seconds = SETTINGS["camera_capture_timeout_seconds"]
 app.state.auth_manager = AuthManager(
     username=SETTINGS["auth_username"],
     password_hash=SETTINGS["auth_password_hash"],
@@ -261,6 +268,41 @@ def health():
     return {"status": "ok"}
 
 
+def _optional_sensor_value(value, field_name: str, lower: float, upper: float):
+    if value is None or value == "":
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail=f"Invalid {field_name} value") from None
+    if not math.isfinite(parsed) or not lower <= parsed <= upper:
+        raise HTTPException(status_code=400, detail=f"Invalid {field_name} value")
+    return parsed
+
+
+def _camera_records(request: Request, limit: int):
+    repository = request.app.state.camera_metadata
+    records = repository.list_recent(limit)
+    if request.app.state.settings["camera_storage_backend"] != "supabase":
+        known = {record.get("filename") for record in records}
+        for image in request.app.state.camera_storage.list_images(limit=limit):
+            if image.filename not in known:
+                records.append({
+                    "capture_id": None,
+                    "request_id": image.request_id,
+                    "captured_at": image.modified_at.isoformat(),
+                    "object_path": image.object_path or image.filename,
+                    "filename": image.filename,
+                    "camera_id": request.app.state.settings["camera_device_id"],
+                    "upload_status": "uploaded",
+                    "temperature": None,
+                    "humidity": None,
+                    "moisture": None,
+                })
+        records.sort(key=lambda row: row["captured_at"], reverse=True)
+    return records[:limit]
+
+
 @app.get("/")
 def root():
     return FileResponse(FRONTEND_DIR / "index.html", media_type="text/html")
@@ -351,10 +393,38 @@ async def upload_camera_image(request: Request):
         except ValueError:
             raise HTTPException(status_code=400, detail="Invalid Content-Length header") from None
 
-    async with request.form(max_files=1, max_fields=0, max_part_size=upload_limit) as form:
+    # Multipart scalar metadata is bounded separately; JPEG bytes are limited below while read.
+    async with request.form(max_files=1, max_fields=6, max_part_size=1024) as form:
+        allowed_fields = {"file", "request_id", "captured_at", "camera_id", "temperature", "humidity", "moisture"}
+        if any(field not in allowed_fields for field in form.keys()):
+            raise HTTPException(status_code=400, detail="Unexpected multipart field")
         file = form.get("file")
+        request_id = form.get("request_id")
         if not isinstance(file, StarletteUploadFile):
             raise HTTPException(status_code=400, detail="A JPEG file is required")
+        if request_id is not None:
+            if not isinstance(request_id, str):
+                raise HTTPException(status_code=400, detail="Invalid camera request ID")
+            try:
+                request_id = normalize_request_id(request_id)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Invalid camera request ID") from None
+        camera_id = form.get("camera_id", settings["camera_device_id"])
+        if not isinstance(camera_id, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", camera_id):
+            raise HTTPException(status_code=400, detail="Invalid camera identifier")
+        captured_at_value = form.get("captured_at")
+        captured_at = datetime.now(timezone.utc)
+        if captured_at_value:
+            try:
+                captured_at = datetime.fromisoformat(str(captured_at_value).replace("Z", "+00:00"))
+                if captured_at.tzinfo is None:
+                    raise ValueError
+                captured_at = captured_at.astimezone(timezone.utc)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Invalid capture timestamp") from None
+        temperature = _optional_sensor_value(form.get("temperature"), "temperature", -50, 100)
+        humidity = _optional_sensor_value(form.get("humidity"), "humidity", 0, 100)
+        moisture = _optional_sensor_value(form.get("moisture"), "moisture", 0, 100)
         if file.content_type not in {"image/jpeg", "image/jpg"}:
             raise HTTPException(status_code=400, detail="Only JPEG images are allowed")
         image_data = await file.read(upload_limit + 1)
@@ -362,55 +432,219 @@ async def upload_camera_image(request: Request):
             raise HTTPException(status_code=413, detail="Image exceeds the configured upload size limit")
         if len(image_data) < 4 or not image_data.startswith(b"\xff\xd8\xff") or not image_data.endswith(b"\xff\xd9"):
             raise HTTPException(status_code=400, detail="Uploaded file is not a valid JPEG image")
-    filename = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}_{uuid.uuid4().hex}.jpg"
+    if request_id is not None:
+        try:
+            existing = await run_in_threadpool(request.app.state.camera_metadata.get_by_request_id, request_id)
+        except Exception as error:
+            logger.warning("camera_metadata_lookup_failed error_type=%s", type(error).__name__)
+            raise HTTPException(status_code=503, detail="Camera metadata service is unavailable") from None
+        if existing and existing.get("upload_status") == "uploaded":
+            return {
+                "success": True,
+                "filename": existing["filename"],
+                "capture_id": existing["capture_id"],
+                "request_id": request_id,
+            }
+    capture_id = str(uuid.uuid4())
+    filename = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}_{capture_id.replace('-', '')}.jpg"
+    object_stored = False
     try:
-        request.app.state.camera_storage.save(filename, image_data)
+        stored = await run_in_threadpool(
+            request.app.state.camera_storage.save, filename, image_data, request_id, captured_at
+        )
+        object_stored = True
+        record = capture_metadata(
+            capture_id=capture_id,
+            request_id=request_id,
+            object_path=stored.object_path or filename,
+            camera_id=camera_id,
+            captured_at=captured_at,
+            temperature=temperature,
+            humidity=humidity,
+            moisture=moisture,
+        )
+        uploaded_record = await run_in_threadpool(request.app.state.camera_metadata.record_uploaded, record)
     except Exception as error:
-        print("Camera storage failed; error type:", type(error).__name__)
-        raise HTTPException(status_code=503, detail="Camera storage is unavailable") from None
-    return {"success": True, "filename": filename}
+        logger.warning("camera_upload_persistence_failed error_type=%s", type(error).__name__)
+        if request_id is not None:
+            capture_registry.mark_failed(request_id, "Image or metadata could not be saved")
+        detail = "Camera storage is unavailable" if not object_stored else "Camera image could not be fully recorded"
+        raise HTTPException(status_code=503, detail=detail) from None
+    if request_id is not None:
+        capture_registry.mark_uploaded(request_id)
+    response = {"success": True, "filename": filename, "capture_id": uploaded_record["capture_id"]}
+    if request_id is not None:
+        response["request_id"] = request_id
+    return response
 
 
 @app.get("/camera/latest")
 async def get_latest_camera_image(request: Request):
-    storage = request.app.state.camera_storage
     try:
-        images = storage.list_images()
+        images = await run_in_threadpool(_camera_records, request, 1)
     except Exception as error:
-        print("Camera storage failed; error type:", type(error).__name__)
+        logger.warning("camera_history_lookup_failed error_type=%s", type(error).__name__)
         raise HTTPException(status_code=503, detail="Camera storage is unavailable") from None
     if not images:
         raise HTTPException(status_code=404, detail="No camera images available")
     try:
-        data = storage.read(images[0].filename)
+        data = await run_in_threadpool(_read_camera_record, request, images[0])
     except Exception as error:
-        print("Camera storage failed; error type:", type(error).__name__)
+        logger.warning("camera_image_read_failed error_type=%s", type(error).__name__)
         raise HTTPException(status_code=503, detail="Camera storage is unavailable") from None
     return Response(data, media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
 
 
 @app.get("/camera/history")
-async def get_camera_history(request: Request):
+async def get_camera_history(request: Request, limit: int = 20):
+    if not 1 <= limit <= 100:
+        raise HTTPException(status_code=400, detail="Limit must be between 1 and 100")
     try:
-        images = request.app.state.camera_storage.list_images()
+        images = await run_in_threadpool(_camera_records, request, limit)
     except Exception as error:
-        print("Camera storage failed; error type:", type(error).__name__)
+        logger.warning("camera_history_lookup_failed error_type=%s", type(error).__name__)
         raise HTTPException(status_code=503, detail="Camera storage is unavailable") from None
-    return {"count": len(images), "images": [{"filename": image.filename, "url": f"/camera/images/{image.filename}"} for image in images]}
+    return {
+        "count": len(images),
+        "images": [
+            {
+                "capture_id": image.get("capture_id"),
+                "filename": image["filename"],
+                "url": f"/camera/images/{image['filename']}",
+                "captured_at": image["captured_at"],
+                "request_id": image.get("request_id"),
+                "camera_id": image.get("camera_id"),
+                "temperature": image.get("temperature"),
+                "humidity": image.get("humidity"),
+                "moisture": image.get("moisture"),
+            }
+            for image in images
+        ],
+    }
+
+
+@app.post("/camera/capture", status_code=202)
+def request_camera_capture():
+    if not app.state.settings["enable_mqtt_ingestion"]:
+        raise HTTPException(status_code=503, detail="Camera capture is unavailable because MQTT ingestion is disabled")
+    capture = capture_registry.create()
+    metadata_request = {
+        "capture_id": str(uuid.uuid4()),
+        "request_id": capture["request_id"],
+        "captured_at": None,
+        "object_path": None,
+        "filename": None,
+        "camera_id": app.state.settings["camera_device_id"],
+        "upload_status": "requested",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "temperature": None,
+        "humidity": None,
+        "moisture": None,
+    }
+    try:
+        app.state.camera_metadata.create_requested(metadata_request)
+    except Exception as error:
+        capture_registry.mark_failed(capture["request_id"], "Capture metadata could not be saved")
+        logger.warning("camera_capture_metadata_create_failed error_type=%s", type(error).__name__)
+        raise HTTPException(status_code=503, detail="Capture metadata service is unavailable") from None
+    try:
+        send_camera_capture(capture["request_id"])
+    except Exception as error:
+        capture_registry.mark_failed(capture["request_id"], "Camera request could not be sent")
+        try:
+            app.state.camera_metadata.update_status(metadata_request["capture_id"], "failed")
+        except Exception:
+            pass
+        logger.warning("camera_capture_request_failed error_type=%s", type(error).__name__)
+        raise HTTPException(status_code=503, detail="Camera is offline or the capture request could not be sent") from None
+    return {
+        **capture,
+        "capture_id": metadata_request["capture_id"],
+        "timeout_seconds": app.state.settings["camera_capture_timeout_seconds"],
+        "message": "Capture request sent; waiting for the camera image upload",
+    }
+
+
+@app.get("/camera/captures/{request_id}")
+def get_camera_capture_status(request_id: str, request: Request):
+    try:
+        request_id = normalize_request_id(request_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid camera request ID") from None
+    capture = capture_registry.get(request_id)
+    try:
+        stored = request.app.state.camera_metadata.get_by_request_id(request_id)
+    except Exception as error:
+        logger.warning("camera_metadata_lookup_failed error_type=%s", type(error).__name__)
+        raise HTTPException(status_code=503, detail="Camera status is unavailable") from None
+    if stored and stored.get("upload_status") == "uploaded":
+        return {
+            "capture_id": stored["capture_id"],
+            "request_id": request_id,
+            "status": "uploaded",
+            "created_at": stored.get("created_at"),
+            "updated_at": stored.get("captured_at"),
+            "error": None,
+            "image_url": f"/camera/images/{stored['filename']}",
+        }
+    if capture is not None and capture["status"] in {"requested", "capturing"}:
+        if stored and capture["status"] == "capturing":
+            try:
+                request.app.state.camera_metadata.update_status(stored["capture_id"], "capturing")
+            except Exception:
+                logger.warning("camera_status_persistence_failed")
+        return {**capture, "capture_id": stored.get("capture_id")}
+    if stored:
+        if capture and capture["status"] == "failed" or stored.get("upload_status") == "failed":
+            request.app.state.camera_metadata.update_status(stored["capture_id"], "failed")
+            return {"capture_id": stored["capture_id"], "request_id": request_id, "status": "failed", "error": "Camera did not upload an image before the request timed out"}
+        created = stored.get("created_at")
+        if created:
+            try:
+                created_at = datetime.fromisoformat(created.replace("Z", "+00:00"))
+                if (datetime.now(timezone.utc) - created_at).total_seconds() >= request.app.state.settings["camera_capture_timeout_seconds"]:
+                    request.app.state.camera_metadata.update_status(stored["capture_id"], "failed")
+                    return {"capture_id": stored["capture_id"], "request_id": request_id, "status": "failed", "error": "Camera did not upload an image before the request timed out"}
+            except (ValueError, TypeError):
+                pass
+        return {"capture_id": stored["capture_id"], "request_id": request_id, "status": stored.get("upload_status", "requested"), "created_at": created, "updated_at": created, "error": None}
+    if capture is not None:
+        return capture
+    raise HTTPException(status_code=404, detail="Camera capture request not found")
 
 
 @app.get("/camera/images/{filename}")
 async def get_camera_image(filename: str, request: Request):
     if Path(filename).name != filename or not filename.lower().endswith(".jpg"):
         raise HTTPException(status_code=404, detail="Image not found")
+    if request.app.state.settings["camera_storage_backend"] == "supabase" and not re.fullmatch(
+        r"\d{8}T\d{6}_[0-9a-f]{32}\.jpg", filename
+    ):
+        raise HTTPException(status_code=404, detail="Image not found")
     try:
-        data = request.app.state.camera_storage.read(filename)
+        record = await run_in_threadpool(request.app.state.camera_metadata.get_by_filename, filename)
+        if request.app.state.settings["camera_storage_backend"] == "supabase" and (
+            not record or record.get("upload_status") != "uploaded"
+        ):
+            raise FileNotFoundError("Camera image not found.")
+        if record:
+            data = await run_in_threadpool(_read_camera_record, request, record)
+        else:
+            data = await run_in_threadpool(request.app.state.camera_storage.read, filename)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="Image not found")
     except Exception as error:
         print("Camera storage failed; error type:", type(error).__name__)
         raise HTTPException(status_code=503, detail="Camera storage is unavailable") from None
     return Response(data, media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
+
+
+def _read_camera_record(request: Request, record: dict) -> bytes:
+    storage = request.app.state.camera_storage
+    object_path = record.get("object_path") or record["filename"]
+    if hasattr(storage, "read_path"):
+        return storage.read_path(object_path)
+    return storage.read(record["filename"])
 
 
 app.mount("/", StaticFiles(directory=FRONTEND_DIR), name="frontend-assets")

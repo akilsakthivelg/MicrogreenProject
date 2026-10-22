@@ -261,6 +261,66 @@ td {
     text-align: center;
 }
 
+.camera-actions {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+    margin: 14px 0;
+}
+
+#cameraCaptureButton {
+    border: 0;
+    border-radius: 8px;
+    padding: 10px 16px;
+    background: #15803d;
+    color: #fff;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+#cameraCaptureButton:disabled {
+    cursor: wait;
+    opacity: 0.65;
+}
+
+#cameraCaptureStatus {
+    color: #4b5563;
+}
+
+.camera-section > h3 {
+    margin: 22px 0 12px;
+}
+
+.camera-gallery {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 16px;
+}
+
+.camera-gallery figure {
+    min-width: 0;
+    padding: 10px;
+    background: #fff;
+    border-radius: 10px;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
+}
+
+.camera-gallery img {
+    display: block;
+    width: 100%;
+    aspect-ratio: 4 / 3;
+    object-fit: contain;
+    background: #f3f3f3;
+    border-radius: 7px;
+}
+
+.camera-gallery figcaption {
+    margin-top: 8px;
+    color: #4b5563;
+    font-size: 13px;
+}
+
 .camera-card img {
     width: 100%;
     max-width: 550px;

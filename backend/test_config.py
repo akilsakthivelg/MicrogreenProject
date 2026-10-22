@@ -12,6 +12,7 @@ def private_settings(**extra):
         "AUTH_PASSWORD_HASH": TEST_HASH,
         "AUTH_ROLE": "viewer",
         "CORS_ORIGINS": "https://dashboard.example.invalid",
+        "CAMERA_STORAGE_BACKEND": "local",
     }
     values.update(extra)
     return values
@@ -172,6 +173,44 @@ class ConfigLoadingTests(unittest.TestCase):
                 PUBLIC_DEPLOYMENT="true", CAMERA_STORAGE_BACKEND="s3", S3_ENDPOINT_URL="http://objects.example.invalid",
                 S3_BUCKET="dummy-bucket", S3_REGION="test-region-1",
             ))
+
+    def test_supabase_configuration_requires_key_without_showing_values(self):
+        with self.assertRaisesRegex(RuntimeError, "SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY") as caught:
+            load_settings(private_settings(CAMERA_STORAGE_BACKEND="supabase"))
+        self.assertNotIn("dummy", str(caught.exception))
+
+    def test_supabase_configuration_uses_private_bucket_default(self):
+        settings = load_settings(private_settings(
+            CAMERA_STORAGE_BACKEND="supabase",
+            SUPABASE_URL="https://example-project.supabase.co",
+            SUPABASE_SERVICE_ROLE_KEY="dummy-service-role-key",
+        ))
+        self.assertEqual(settings["supabase"]["bucket"], "microgreen-images")
+        self.assertEqual(settings["supabase"]["url"], "https://example-project.supabase.co")
+
+    def test_supabase_configuration_rejects_non_https_and_invalid_project_url(self):
+        for invalid_url in ("http://example-project.supabase.co", "https://supabase.co/path"):
+            with self.subTest(url=invalid_url), self.assertRaisesRegex(RuntimeError, "SUPABASE_URL"):
+                load_settings(private_settings(
+                    CAMERA_STORAGE_BACKEND="supabase",
+                    SUPABASE_URL=invalid_url,
+                    SUPABASE_SERVICE_ROLE_KEY="dummy-service-role-key",
+                ))
+
+    def test_existing_r2_adapter_configuration_remains_supported(self):
+        settings = load_settings(private_settings(
+            CAMERA_STORAGE_BACKEND="r2",
+            R2_ACCOUNT_ID="a" * 32,
+            R2_ACCESS_KEY_ID="dummy-access-key",
+            R2_SECRET_ACCESS_KEY="dummy-secret-key",
+            R2_BUCKET_NAME="dummy-bucket",
+        ))
+        self.assertEqual(settings["r2"]["region"], "auto")
+        self.assertEqual(settings["r2"]["endpoint_url"], f"https://{'a' * 32}.r2.cloudflarestorage.com")
+
+    def test_camera_storage_backend_must_be_explicit(self):
+        with self.assertRaisesRegex(RuntimeError, "CAMERA_STORAGE_BACKEND explicitly"):
+            load_settings(private_settings(CAMERA_STORAGE_BACKEND=""))
 
 
 if __name__ == "__main__":
