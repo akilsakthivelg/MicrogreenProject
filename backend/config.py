@@ -101,6 +101,8 @@ def load_settings(environ: Mapping[str, str] | None = None) -> dict:
     enable_database = _bool_value(source, "ENABLE_DATABASE", False)
     enable_supabase_sensor_history = _bool_value(source, "ENABLE_SUPABASE_SENSOR_HISTORY", False)
     enable_supabase_command_history = _bool_value(source, "ENABLE_SUPABASE_COMMAND_HISTORY", False)
+    enable_ai_analysis = _bool_value(source, "ENABLE_AI_ANALYSIS", False)
+    enable_ai_scheduler = _bool_value(source, "ENABLE_AI_SCHEDULER", False)
     enable_mqtt = _bool_value(source, "ENABLE_MQTT_INGESTION", False)
     enable_scheduler = _bool_value(source, "ENABLE_SCHEDULER", False)
     enable_commands = _bool_value(source, "ENABLE_DEVICE_COMMANDS", False)
@@ -194,6 +196,43 @@ def load_settings(environ: Mapping[str, str] | None = None) -> dict:
     camera_upload_rate_window = _bounded_int(source, "CAMERA_UPLOAD_RATE_WINDOW_SECONDS", 60, 10, 3600)
     camera_capture_timeout = _bounded_int(source, "CAMERA_CAPTURE_TIMEOUT_SECONDS", 120, 10, 900)
 
+    if enable_ai_scheduler and not enable_ai_analysis:
+        raise RuntimeError("ENABLE_AI_SCHEDULER requires ENABLE_AI_ANALYSIS=true.")
+    ai_api_key = source.get("MODEL_API_KEY", "").strip()
+    ai_model = source.get("AI_MODEL", "gemini-3.8-flash").strip()
+    ai_base_url = source.get(
+        "AI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/"
+    ).strip()
+    if enable_ai_analysis:
+        if not ai_api_key:
+            raise RuntimeError("Missing required environment variable: MODEL_API_KEY")
+        if not ai_model or len(ai_model) > 128:
+            raise RuntimeError("AI_MODEL must be a non-empty model identifier of at most 128 characters.")
+        try:
+            parsed_ai_url = urlsplit(ai_base_url)
+            valid_ai_url = (
+                parsed_ai_url.scheme == "https"
+                and parsed_ai_url.hostname == "generativelanguage.googleapis.com"
+                and parsed_ai_url.path == "/v1beta/openai/"
+                and not parsed_ai_url.query
+                and not parsed_ai_url.fragment
+                and not parsed_ai_url.username
+                and not parsed_ai_url.password
+                and parsed_ai_url.port is None
+            )
+        except ValueError:
+            valid_ai_url = False
+        if not valid_ai_url:
+            raise RuntimeError("AI_BASE_URL must be the HTTPS Gemini OpenAI-compatible endpoint.")
+        if storage_backend != "supabase":
+            raise RuntimeError("ENABLE_AI_ANALYSIS requires CAMERA_STORAGE_BACKEND=supabase.")
+        if not enable_mqtt or not enable_supabase_sensor_history:
+            raise RuntimeError(
+                "ENABLE_AI_ANALYSIS requires ENABLE_MQTT_INGESTION and ENABLE_SUPABASE_SENSOR_HISTORY."
+            )
+        if public_deployment and not camera_upload_token:
+            raise RuntimeError("ENABLE_AI_ANALYSIS requires CAMERA_UPLOAD_TOKEN in public deployment mode.")
+
     if enable_commands and (not enable_mqtt or not (enable_database or enable_supabase_command_history)):
         raise RuntimeError(
             "ENABLE_DEVICE_COMMANDS requires ENABLE_MQTT_INGESTION and a configured command-history database."
@@ -214,6 +253,8 @@ def load_settings(environ: Mapping[str, str] | None = None) -> dict:
         "enable_database": enable_database,
         "enable_supabase_sensor_history": enable_supabase_sensor_history,
         "enable_supabase_command_history": enable_supabase_command_history,
+        "enable_ai_analysis": enable_ai_analysis,
+        "enable_ai_scheduler": enable_ai_scheduler,
         "enable_mqtt_ingestion": enable_mqtt,
         "enable_scheduler": enable_scheduler,
         "enable_device_commands": enable_commands,
@@ -327,6 +368,14 @@ def load_settings(environ: Mapping[str, str] | None = None) -> dict:
             "service_role_key": required["SUPABASE_SERVICE_ROLE_KEY"],
             "bucket": storage_bucket,
             "timeout_seconds": _bounded_int(source, "SUPABASE_TIMEOUT_SECONDS", 10, 2, 30),
+        }
+    if enable_ai_analysis:
+        settings["ai"] = {
+            "api_key": ai_api_key,
+            "model": ai_model,
+            "base_url": ai_base_url,
+            "capture_timeout_seconds": camera_capture_timeout,
+            "camera_device_id": settings["camera_device_id"],
         }
     if enable_supabase_sensor_history and storage_backend != "supabase":
         raise RuntimeError("ENABLE_SUPABASE_SENSOR_HISTORY requires CAMERA_STORAGE_BACKEND=supabase.")

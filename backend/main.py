@@ -22,6 +22,8 @@ from camera_storage import create_camera_storage
 from camera_metadata import capture_metadata, create_capture_repository
 from sensor_history import create_sensor_history
 from supabase_command_history import create_command_history
+from ai_insights import create_ai_service
+from ai_scheduler import start_ai_scheduler, stop_ai_scheduler
 from database import (
     get_command_history,
     get_device_history,
@@ -63,6 +65,9 @@ app.state.camera_storage = create_camera_storage(SETTINGS)
 app.state.camera_metadata = create_capture_repository(SETTINGS)
 app.state.sensor_history = create_sensor_history(SETTINGS)
 app.state.command_history = create_command_history(SETTINGS)
+app.state.ai_service = create_ai_service(
+    SETTINGS, app.state.sensor_history, app.state.camera_metadata, app.state.camera_storage
+)
 app.state.camera_upload_auth = CameraUploadAuthenticator(
     token=SETTINGS["camera_upload_token"],
     max_attempts=SETTINGS["camera_upload_max_attempts"],
@@ -255,6 +260,8 @@ def startup_event():
         start_mqtt()
     if app.state.settings["enable_scheduler"]:
         start_scheduler()
+    if app.state.settings.get("enable_ai_scheduler"):
+        start_ai_scheduler(app.state.ai_service, app.state.settings)
 
 
 @app.on_event("shutdown")
@@ -263,6 +270,8 @@ def shutdown_event():
         return
     if app.state.settings["enable_scheduler"]:
         stop_scheduler()
+    if app.state.settings.get("enable_ai_scheduler"):
+        stop_ai_scheduler()
     if app.state.settings["enable_mqtt_ingestion"]:
         stop_mqtt()
 
@@ -374,6 +383,19 @@ def command_history(limit: int = 100):
     if not app.state.settings["enable_database"]:
         return []
     return get_command_history(limit)
+
+
+@app.get("/ai/insights")
+def ai_insights(request: Request, limit: int = 10):
+    if not 1 <= limit <= 50:
+        raise HTTPException(status_code=400, detail="Limit must be between 1 and 50")
+    service = request.app.state.ai_service
+    if service is None:
+        return []
+    try:
+        return service.recent(limit)
+    except RuntimeError:
+        raise HTTPException(status_code=503, detail="AI insights are temporarily unavailable") from None
 
 
 @app.post("/camera/upload")

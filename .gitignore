@@ -18,6 +18,7 @@
 **/uploads/
 **/camera_uploads/
 **/camera-images/
+backend/data/chroma_db/
 backend/tmprc8_zp0t/
 
 # Local database files and dumps. Re-include only versioned SQL migrations.

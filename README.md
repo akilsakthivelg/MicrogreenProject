@@ -18,7 +18,7 @@ The intended system connects environmental sensing and device status to a dashbo
 - A versioned initial MySQL schema migration. It has **not** been applied automatically.
 - Authenticated camera capture/status APIs, a recent-image gallery, upload validation, private Supabase Storage with persistent PostgreSQL metadata, and local/S3-compatible development adapters.
 - Markdown crop, cultivation, safety, and evidence knowledge documents.
-- Optional RAG modules and Muse API example scripts, with separate dependencies.
+- Read-only RAG analysis using the project knowledge files, Gemini-compatible inference, scheduled Supabase insight storage, and a dashboard insights panel. The analysis scheduler is opt-in and independent of device-control scheduling.
 - Offline backend test modules. Their presence is not a claim that hardware or cloud integration has been tested.
 
 ### Not included or not verified
@@ -26,7 +26,7 @@ The intended system connects environmental sensing and device status to a dashbo
 - ESP32 controller and ESP32-CAM firmware are absent from the committed repository.
 - No end-to-end camera, sensor, actuator, or deployment workflow is verified here.
 - The MySQL migration is provided for review; it must be applied deliberately to the intended database.
-- The RAG example code is not exposed as a FastAPI analysis route and has not been validated as a cultivation recommendation system.
+- AI-generated cultivation guidance has not been validated as an agronomic recommendation system; it is advisory and must not control hardware.
 - No production hosting, persistent cloud storage, or public deployment is configured.
 
 ## Architecture
@@ -154,21 +154,22 @@ The committed FastAPI application defines these routes:
 | `GET` | `/style.css`, `/app.js` | Public dashboard assets |
 | `GET` | `/sensors`, `/status` | Dashboard-authenticated data |
 | `GET` | `/history/sensors`, `/history/devices`, `/history/commands` | Dashboard-authenticated history |
+| `GET` | `/ai/insights` | Dashboard-authenticated advisory analysis history |
 | `POST` | `/commands` | Authenticated admin plus explicit device-command configuration |
 | `POST` | `/camera/upload` | Separate camera-upload token |
 | `GET` | `/camera/latest`, `/camera/history`, `/camera/images/{filename}` | Dashboard-authenticated image access |
 
 Camera upload authentication does not grant access to dashboard routes. Device commands remain disabled unless `ENABLE_DEVICE_COMMANDS` is explicitly enabled and the required authorization and service configuration are satisfied. Scheduler startup is separately controlled and remains disabled by default.
 
-## Optional RAG examples
+## RAG analysis
 
-The RAG dependencies are separate from the normal backend requirements. From `backend/`, install them only when working on those examples:
+RAG dependencies are part of the root runtime requirements. From `backend/`, the convenience include can install the same canonical list:
 
 ```powershell
 python -m pip install -r requirements-rag.txt
 ```
 
-The example scripts use `MODEL_API_KEY` and `META_BASE_URL` from local environment configuration; those optional variables are not included in the backend template. Never put model credentials in frontend code or firmware. `ingest_knowledge.py` builds a local ChromaDB index (default path: `backend/data/chroma_db`); the committed ignore rules do not explicitly exclude that directory, so review generated files before committing. The Muse example scripts can make external model API requests when run; they are not offline tests, and their behavior has not been validated for cultivation guidance.
+RAG analysis uses the Markdown files under `backend/knowledge`, a local ChromaDB index, and the Gemini API. `MODEL_API_KEY` is backend-only; the frontend never receives it. Sensor readings and camera images are sent to Google when analysis runs. The index is generated during deployment and `backend/data/chroma_db/` is ignored by Git. AI output is advisory, can be wrong, and never issues device commands. See [`backend/CLOUD_DEPLOYMENT.md`](backend/CLOUD_DEPLOYMENT.md) for Render setup and scheduling limitations.
 
 ## Offline tests
 

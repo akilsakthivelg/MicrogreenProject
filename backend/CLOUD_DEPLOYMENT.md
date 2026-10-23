@@ -4,7 +4,7 @@ This stage prepares configuration and safety boundaries; it does not make the ap
 
 ## Safe defaults
 
-- `ENABLE_DATABASE`, `ENABLE_MQTT_INGESTION`, `ENABLE_SUPABASE_SENSOR_HISTORY`, `ENABLE_SUPABASE_COMMAND_HISTORY`, `ENABLE_SCHEDULER`, and `ENABLE_DEVICE_COMMANDS` default to `false`.
+- `ENABLE_DATABASE`, `ENABLE_MQTT_INGESTION`, `ENABLE_SUPABASE_SENSOR_HISTORY`, `ENABLE_SUPABASE_COMMAND_HISTORY`, `ENABLE_SCHEDULER`, `ENABLE_DEVICE_COMMANDS`, `ENABLE_AI_ANALYSIS`, and `ENABLE_AI_SCHEDULER` default to `false`.
 - `PUBLIC_DEPLOYMENT` defaults to `true`. Health is minimal; data routes require dashboard authentication, and camera uploads require the separate camera token.
 - Scheduler startup is opt-in and also requires device commands and MQTT ingestion. The existing one-minute interval is unchanged.
 - Device commands are rejected before MQTT publishing and command-history writes unless explicitly enabled. The standalone command publisher no longer connects or sends a hardcoded test command when imported or run without the flag.
@@ -78,6 +78,14 @@ To store MQTT sensor readings in Supabase, keep `CAMERA_STORAGE_BACKEND=supabase
 The `migrations/004_command_history_supabase.sql` migration creates a private command-history table; apply it manually before enabling `ENABLE_SUPABASE_COMMAND_HISTORY=true`. It uses the existing Supabase service-role configuration and does not enable device commands. `/history/commands` then reads the recent command records, and accepted dashboard command requests are recorded there. These rows indicate a command request was published by the backend; they are not proof that a physical device completed it.
 
 Do not enable `ENABLE_DEVICE_COMMANDS` as part of history setup. Commands publish MQTT messages to physical devices and require MQTT ingestion, an authenticated admin role, and command-history storage (MySQL or the Supabase command-history flag). Before enabling them, separately verify authorization, inspect the target firmware's handling, and approve a controlled hardware test. Scheduler startup remains disabled.
+
+## Gemini RAG analysis
+
+The dashboard's `/ai/insights` endpoint and panel show private analysis records. The API key stays in the backend environment; the browser never receives it. The RAG retrieval source is the versioned Markdown in `backend/knowledge`, indexed locally by ChromaDB. Configure `MODEL_API_KEY` in Render's secret environment, plus `AI_MODEL=gemini-3.8-flash` and `AI_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/`. Google receives sensor readings, retrieved knowledge excerpts, and (for image analysis) camera JPEG bytes. Do not use the feature if that external processing is unacceptable. Outputs are unverified advice and are never converted into device commands.
+
+Manually apply `migrations/005_ai_insights.sql` in Supabase. Configure `CAMERA_STORAGE_BACKEND=supabase`, `ENABLE_MQTT_INGESTION=true`, `ENABLE_SUPABASE_SENSOR_HISTORY=true`, and a valid `CAMERA_UPLOAD_TOKEN`. Set `ENABLE_AI_ANALYSIS=true` to enable the feature and `ENABLE_AI_SCHEDULER=true` to schedule both jobs: sensor analysis every 3 hours and a fresh camera-only capture followed by image analysis every 8 hours. The camera must be connected to MQTT, subscribed to the existing camera command topic, and able to upload successfully. This scheduler never switches lights or sends relay commands; keep the existing `ENABLE_SCHEDULER=false`.
+
+For Render, use build command `python -m pip install -r requirements.txt && python backend/ingest_knowledge.py`; keep the repository root as the root directory and the existing backend Uvicorn start command. Chroma's index is generated from GitHub knowledge files during build and is excluded from Git. The in-process intervals are measured from service start and do not run immediately or catch up after downtime. Render Free web services spin down after 15 minutes without inbound traffic, so these intervals are not reliable on a sleeping instance; use an always-on instance or a separately managed scheduler for dependable timing. Test the first sensor and image results before relying on them.
 
 ## Blockers before public deployment
 

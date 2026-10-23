@@ -39,7 +39,7 @@ function showDashboard(session) {
     if (!refreshTimersStarted) {
         refreshTimersStarted = true;
         setInterval(() => { loadSensors(); loadStatus(); }, 5000);
-        setInterval(() => { loadSensorHistory(); loadCommandHistory(); loadCameraGallery(); }, 15000);
+        setInterval(() => { loadSensorHistory(); loadCommandHistory(); loadCameraGallery(); loadAIInsights(); }, 15000);
     }
 }
 
@@ -218,6 +218,38 @@ async function loadCommandHistory() {
     } catch (error) { console.error("Command history error:", error); }
 }
 
+async function loadAIInsights() {
+    const container = document.getElementById("aiInsights");
+    try {
+        const response = await apiFetch("/ai/insights?limit=10");
+        if (!response.ok) throw new Error("AI insights are unavailable");
+        const rows = await response.json();
+        container.replaceChildren();
+        if (!rows.length) {
+            const empty = document.createElement("p");
+            empty.textContent = "No AI analysis yet. Scheduled analyses appear here after they run.";
+            container.appendChild(empty);
+            return;
+        }
+        rows.forEach(row => {
+            const article = document.createElement("article");
+            article.className = "ai-insight";
+            const heading = document.createElement("h3");
+            heading.textContent = `${row.analysis_type === "image" ? "Image analysis" : "Sensor analysis"} · ${formatTimestamp(row.created_at)}`;
+            const result = document.createElement("p");
+            result.className = "ai-insight-result";
+            result.textContent = row.result || "No analysis text returned.";
+            const sources = document.createElement("p");
+            sources.className = "ai-insight-sources";
+            sources.textContent = `Knowledge sources: ${(row.source_files || []).join(", ") || "none"}`;
+            article.append(heading, result, sources);
+            container.appendChild(article);
+        });
+    } catch (_) {
+        container.textContent = "AI insights are temporarily unavailable.";
+    }
+}
+
 async function loadCameraGallery() {
     const imageElement = document.getElementById("latestCameraImage");
     const gallery = document.getElementById("cameraGallery");
@@ -301,7 +333,7 @@ document.getElementById("cameraCaptureButton").addEventListener("click", async (
 });
 
 async function loadDashboard() {
-    await Promise.all([loadSensors(), loadStatus(), loadSensorHistory(), loadCommandHistory(), loadCameraGallery()]);
+    await Promise.all([loadSensors(), loadStatus(), loadSensorHistory(), loadCommandHistory(), loadCameraGallery(), loadAIInsights()]);
 }
 
 loadSession();
