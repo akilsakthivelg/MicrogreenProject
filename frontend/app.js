@@ -35,6 +35,7 @@ function showDashboard(session) {
     currentSession = session;
     document.getElementById("loginPanel").hidden = true;
     document.getElementById("dashboard").hidden = false;
+    document.getElementById("aiRunActions").hidden = !session.can_run_ai;
     const buttons = document.querySelectorAll(".device-toggle");
     buttons.forEach(button => { button.disabled = !session.can_control; });
     loadDashboard();
@@ -293,6 +294,32 @@ async function approveAIRecommendation(insightId, index, recommendation, button)
         alert(error.message || "The command was not sent.");
     }
 }
+
+async function runAIAnalysis(analysisType, button) {
+    const status = document.getElementById("aiRunStatus");
+    button.disabled = true;
+    status.textContent = analysisType === "image"
+        ? "Requesting a camera image, then analyzing it..."
+        : "Analyzing recent sensor history...";
+    try {
+        const response = await apiFetch(`/ai/analyze/${analysisType}`, { method: "POST" });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.detail || "AI analysis could not be completed.");
+        status.textContent = "Analysis completed.";
+        await loadAIInsights();
+    } catch (error) {
+        status.textContent = error.message || "AI analysis could not be completed.";
+    } finally {
+        button.disabled = false;
+    }
+}
+
+document.getElementById("runSensorAnalysis").addEventListener("click", event => {
+    runAIAnalysis("sensor", event.currentTarget);
+});
+document.getElementById("runImageAnalysis").addEventListener("click", event => {
+    runAIAnalysis("image", event.currentTarget);
+});
 
 async function loadCameraGallery() {
     const imageElement = document.getElementById("latestCameraImage");

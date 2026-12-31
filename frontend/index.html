@@ -105,13 +105,18 @@
 </section>
 
 
-        <!-- Read-only AI advice; never triggers device control. -->
+        <!-- AI analysis can be requested manually; actuator proposals stay behind separate approval gates. -->
         <section class="section" id="aiSection">
             <div class="section-header">
                 <h2>AI Growing Insights</h2>
                 <span>Advisory only</span>
             </div>
             <p class="ai-disclaimer">AI observations can be wrong. Check the cited project knowledge and your calibrated sensors before acting.</p>
+            <div id="aiRunActions" class="ai-run-actions" hidden>
+                <button id="runSensorAnalysis" type="button">Analyze sensor history</button>
+                <button id="runImageAnalysis" type="button">Capture and analyze image</button>
+            </div>
+            <p id="aiRunStatus" role="status" aria-live="polite"></p>
             <div id="aiInsights" aria-live="polite">
                 <p>No AI analysis yet.</p>
             </div>

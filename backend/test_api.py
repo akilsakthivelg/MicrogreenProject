@@ -600,6 +600,44 @@ class AuthenticationApiTests(unittest.TestCase):
             manager.role = previous_role
             app.state.ai_service = previous_service
 
+    def test_admin_can_run_manual_ai_analysis_with_scheduler_left_off(self):
+        manager = app.state.auth_manager
+        previous_role = manager.role
+        previous_service = app.state.ai_service
+
+        class FakeAIService:
+            def __init__(self):
+                self.calls = []
+
+            def analyze_sensors(self):
+                self.calls.append("sensor")
+                return "Dummy sensor analysis."
+
+            def analyze_fresh_image(self):
+                self.calls.append("image")
+                return "Dummy image analysis."
+
+        service = FakeAIService()
+        manager.role = "admin"
+        app.state.ai_service = service
+        try:
+            with allow_dummy_password(manager), test_client(test_mode=False) as client:
+                self.assertEqual(submit_login(client).status_code, 200)
+                csrf = client.get("/auth/session").json()["csrf_token"]
+                headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+                with patch.dict(app.state.settings, {
+                    "enable_ai_analysis": True,
+                    "enable_ai_scheduler": False,
+                }):
+                    sensor = client.post("/ai/analyze/sensor", headers=headers)
+                    image = client.post("/ai/analyze/image", headers=headers)
+                self.assertEqual(sensor.status_code, 200)
+                self.assertEqual(image.status_code, 200)
+                self.assertEqual(service.calls, ["sensor", "image"])
+        finally:
+            manager.role = previous_role
+            app.state.ai_service = previous_service
+
     def test_login_brute_force_limit(self):
         manager = app.state.auth_manager
         with patch.object(manager, "verify_credentials", return_value=False) as verify, test_client() as client:

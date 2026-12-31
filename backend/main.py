@@ -211,6 +211,7 @@ def login(credentials: LoginRequest, request: Request):
         "username": session.username,
         "role": session.role,
         "can_control": settings["enable_device_commands"] and session.role == "admin",
+        "can_run_ai": settings.get("enable_ai_analysis", False) and session.role == "admin",
         "can_approve_ai": settings.get("enable_ai_command_approvals", False) and session.role == "admin",
         "csrf_token": session.csrf_token,
     })
@@ -238,6 +239,7 @@ def get_auth_session(request: Request):
         "username": session.username,
         "role": session.role,
         "can_control": settings["enable_device_commands"] and session.role == "admin",
+        "can_run_ai": settings.get("enable_ai_analysis", False) and session.role == "admin",
         "can_approve_ai": settings.get("enable_ai_command_approvals", False) and session.role == "admin",
         "csrf_token": session.csrf_token,
     }
@@ -471,6 +473,36 @@ def ai_insights(request: Request, limit: int = 10):
         return service.recent(limit)
     except RuntimeError:
         raise HTTPException(status_code=503, detail="AI insights are temporarily unavailable") from None
+
+
+@app.post("/ai/analyze/{analysis_type}")
+def run_ai_analysis(analysis_type: str, request: Request):
+    if analysis_type not in {"sensor", "image"}:
+        raise HTTPException(status_code=404, detail="AI analysis type not found")
+    if request.app.state.test_mode:
+        raise HTTPException(status_code=503, detail="AI analysis is unavailable in test mode")
+    settings = request.app.state.settings
+    session = request.state.auth_session
+    if session is None or session.role != "admin":
+        raise HTTPException(status_code=403, detail="Administrator permission is required")
+    if not settings.get("enable_ai_analysis"):
+        raise HTTPException(status_code=503, detail="AI analysis is disabled")
+    service = request.app.state.ai_service
+    if service is None:
+        raise HTTPException(status_code=503, detail="AI analysis is unavailable")
+    try:
+        if analysis_type == "sensor":
+            service.analyze_sensors()
+        else:
+            service.analyze_fresh_image()
+    except Exception as error:
+        logger.warning(
+            "manual_ai_analysis_failed analysis_type=%s error_type=%s",
+            analysis_type,
+            type(error).__name__,
+        )
+        raise HTTPException(status_code=503, detail="AI analysis could not be completed") from None
+    return {"success": True, "analysis_type": analysis_type}
 
 
 @app.post("/camera/upload")
