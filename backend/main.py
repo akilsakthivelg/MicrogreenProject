@@ -22,7 +22,7 @@ from camera_storage import create_camera_storage
 from camera_metadata import capture_metadata, create_capture_repository
 from sensor_history import create_sensor_history
 from supabase_command_history import create_command_history
-from ai_insights import AIRecommendationAlreadyHandled, create_ai_service
+from ai_insights import AIAnalysisStageError, AIRecommendationAlreadyHandled, create_ai_service
 from ai_scheduler import start_ai_scheduler, stop_ai_scheduler
 from database import (
     get_command_history,
@@ -496,11 +496,20 @@ def run_ai_analysis(analysis_type: str, request: Request):
         else:
             service.analyze_fresh_image()
     except Exception as error:
-        logger.warning(
-            "manual_ai_analysis_failed analysis_type=%s error_type=%s",
-            analysis_type,
-            type(error).__name__,
-        )
+        if isinstance(error, AIAnalysisStageError):
+            logger.warning(
+                "manual_ai_analysis_failed analysis_type=%s stage=%s error_type=%s provider_status=%s",
+                analysis_type,
+                error.stage,
+                error.cause_type,
+                error.provider_status if error.provider_status is not None else "none",
+            )
+        else:
+            logger.warning(
+                "manual_ai_analysis_failed analysis_type=%s stage=unknown error_type=%s",
+                analysis_type,
+                type(error).__name__,
+            )
         raise HTTPException(status_code=503, detail="AI analysis could not be completed") from None
     return {"success": True, "analysis_type": analysis_type}
 

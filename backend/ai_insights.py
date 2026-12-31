@@ -33,6 +33,16 @@ class AIRecommendationAlreadyHandled(RuntimeError):
     pass
 
 
+class AIAnalysisStageError(RuntimeError):
+    """Safe failure metadata for diagnostics; never stores provider error text."""
+
+    def __init__(self, stage, cause_type, provider_status=None):
+        super().__init__("AI analysis failed during a configured processing stage.")
+        self.stage = stage
+        self.cause_type = cause_type
+        self.provider_status = provider_status
+
+
 class SupabaseAIInsightRepository:
     def __init__(self, config: dict, opener=urlopen):
         self._url = config["url"].rstrip("/")
@@ -181,29 +191,28 @@ class AIInsightService:
         return passages
 
     def _generate(self, query, passages, image=None):
-        client_factory = self._client_factory
-        if client_factory is None:
-            from openai import OpenAI
-            client_factory = OpenAI
-        client = client_factory(
-            api_key=self.config["api_key"],
-            base_url=self.config["base_url"],
-            timeout=45,
-            max_retries=1,
-        )
-        context = "\n\n".join(
-            f"[Source: {item['source_file']}]\n{item['text']}" for item in passages
-        )
-        content = f"{query}\n\nKnowledge excerpts:\n{context}"
-        if image is not None:
-            content = [
-                {"type": "text", "text": content},
-                {"type": "image_url", "image_url": {
-                    "url": "data:image/jpeg;base64," + base64.b64encode(image).decode("ascii")
-                }},
-            ]
-        incomplete_response = False
         try:
+            client_factory = self._client_factory
+            if client_factory is None:
+                from openai import OpenAI
+                client_factory = OpenAI
+            client = client_factory(
+                api_key=self.config["api_key"],
+                base_url=self.config["base_url"],
+                timeout=45,
+                max_retries=1,
+            )
+            context = "\n\n".join(
+                f"[Source: {item['source_file']}]\n{item['text']}" for item in passages
+            )
+            content = f"{query}\n\nKnowledge excerpts:\n{context}"
+            if image is not None:
+                content = [
+                    {"type": "text", "text": content},
+                    {"type": "image_url", "image_url": {
+                        "url": "data:image/jpeg;base64," + base64.b64encode(image).decode("ascii")
+                    }},
+                ]
             response = client.chat.completions.create(
                 model=self.config["model"],
                 messages=[
@@ -214,16 +223,23 @@ class AIInsightService:
                 max_tokens=700,
             )
             choice = response.choices[0]
-            incomplete_response = getattr(choice, "finish_reason", None) in {"length", "max_tokens"}
             result = choice.message.content
-        except Exception:
+            if getattr(choice, "finish_reason", None) in {"length", "max_tokens"}:
+                raise AIAnalysisStageError("provider_response", "truncated")
+        except AIAnalysisStageError:
+            raise
+        except Exception as error:
             # Provider exceptions can contain request metadata; keep logs and callers sanitized.
-            raise RuntimeError("AI provider request failed.") from None
-        if incomplete_response:
-            raise RuntimeError("AI provider returned an incomplete response.")
+            status = getattr(error, "status_code", None)
+            if not isinstance(status, int) or not 100 <= status <= 599:
+                status = None
+            raise AIAnalysisStageError("provider", type(error).__name__, status) from None
         if not isinstance(result, str) or not result.strip():
-            raise RuntimeError("AI provider returned an empty analysis.")
-        summary, recommendations = self._parse_result(result)
+            raise AIAnalysisStageError("provider_response", "empty") from None
+        try:
+            summary, recommendations = self._parse_result(result)
+        except RuntimeError:
+            raise AIAnalysisStageError("output_validation", "invalid_structured_output") from None
         sources = sorted({item.get("source_file", "unknown") for item in passages})
         return summary, sources, recommendations
 
@@ -278,19 +294,29 @@ class AIInsightService:
         return payload["summary"].strip() or "No concise summary was returned.", accepted
 
     def analyze_sensors(self):
-        readings = self.sensor_history.recent(10)
+        try:
+            readings = self.sensor_history.recent(10)
+        except Exception as error:
+            raise AIAnalysisStageError("sensor_history", type(error).__name__) from None
         if not readings:
-            raise RuntimeError("No sensor history is available for analysis.")
+            raise AIAnalysisStageError("sensor_history", "empty")
         query = (
             "Assess these timestamped microgreen sensor readings. Identify recent patterns and conservative "
             "checks. Moisture is uncalibrated raw data unless the supplied sources say otherwise. Readings: "
             + json.dumps(readings, ensure_ascii=True)
         )
-        result, sources, recommendations = self._generate(query, self._retrieve(query))
-        self.insight_repository.save(
-            analysis_type="sensor", result=result, sources=sources, recommendations=recommendations,
-            sensor_snapshot=readings[0],
-        )
+        try:
+            passages = self._retrieve(query)
+        except Exception as error:
+            raise AIAnalysisStageError("rag_retrieval", type(error).__name__) from None
+        result, sources, recommendations = self._generate(query, passages)
+        try:
+            self.insight_repository.save(
+                analysis_type="sensor", result=result, sources=sources, recommendations=recommendations,
+                sensor_snapshot=readings[0],
+            )
+        except Exception as error:
+            raise AIAnalysisStageError("insight_persistence", type(error).__name__) from None
         return result
 
     def analyze_fresh_image(self):

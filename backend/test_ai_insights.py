@@ -159,15 +159,44 @@ class AIInsightTests(unittest.TestCase):
         self.assertEqual(accepted[0]["device"], "fan")
 
     def test_truncated_fenced_json_is_rejected_instead_of_persisted_as_insight(self):
-        with self.assertRaisesRegex(RuntimeError, "incomplete structured output"):
-            self.service._parse_result('```json\n{"summary":"Observations: temperature at')
+        self.client.result = '```json\n{"summary":"Observations: temperature at'
+        with self.assertRaises(RuntimeError) as caught:
+            self.service.analyze_sensors()
+        self.assertEqual(caught.exception.stage, "output_validation")
         self.assertEqual(self.insights.saved, [])
 
     def test_provider_token_limit_response_is_not_persisted(self):
         self.client.finish_reason = "length"
-        with self.assertRaisesRegex(RuntimeError, "incomplete response"):
+        with self.assertRaises(RuntimeError) as caught:
             self.service.analyze_sensors()
+        self.assertEqual(caught.exception.stage, "provider_response")
+        self.assertEqual(caught.exception.cause_type, "truncated")
         self.assertEqual(self.insights.saved, [])
+
+    def test_provider_failure_exposes_safe_stage_and_status_only(self):
+        class ProviderFailure(Exception):
+            status_code = 429
+
+        def fail_request(**_kwargs):
+            raise ProviderFailure("dummy-sensitive-provider-detail")
+
+        self.client.chat.completions.create = fail_request
+        with self.assertRaises(RuntimeError) as caught:
+            self.service.analyze_sensors()
+        self.assertEqual(caught.exception.stage, "provider")
+        self.assertEqual(caught.exception.provider_status, 429)
+        self.assertNotIn("dummy-sensitive-provider-detail", str(caught.exception))
+        self.assertEqual(self.insights.saved, [])
+
+    def test_rag_failure_reports_retrieval_stage_without_details(self):
+        def fail_retrieval(_query, top_k):
+            raise RuntimeError("dummy-private-retrieval-detail")
+
+        self.service._retrieve_fn = fail_retrieval
+        with self.assertRaises(RuntimeError) as caught:
+            self.service.analyze_sensors()
+        self.assertEqual(caught.exception.stage, "rag_retrieval")
+        self.assertNotIn("dummy-private-retrieval-detail", str(caught.exception))
 
     def test_recommendation_execution_is_claimed_once(self):
         self.service.analyze_sensors()
