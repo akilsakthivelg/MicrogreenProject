@@ -31,6 +31,7 @@ class FakeClient:
                 '"rationale":"Dummy test proposal."}]}'
             )
         self.result = result
+        self.finish_reason = "stop"
         self.kwargs = None
         self.chat = SimpleNamespace(
             completions=SimpleNamespace(create=self.create_completion)
@@ -39,7 +40,9 @@ class FakeClient:
     def create_completion(self, **kwargs):
         self.kwargs = kwargs
         return SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content=self.result))]
+            choices=[SimpleNamespace(
+                message=SimpleNamespace(content=self.result), finish_reason=self.finish_reason
+            )]
         )
 
 
@@ -113,6 +116,7 @@ class AIInsightTests(unittest.TestCase):
         self.assertEqual(self.insights.saved[0]["sources"], ["crop-notes.md"])
         self.assertEqual(self.insights.saved[0]["recommendations"][0]["device"], "fan")
         self.assertIn("return one json object", self.client.kwargs["messages"][0]["content"].lower())
+        self.assertEqual(self.client.kwargs["response_format"], {"type": "json_object"})
 
     def test_image_capture_analysis_uses_mqtt_camera_only_and_embeds_jpeg(self):
         def send_capture(request_id):
@@ -144,6 +148,26 @@ class AIInsightTests(unittest.TestCase):
         summary, accepted = self.service._parse_result("not valid JSON")
         self.assertEqual(summary, "not valid JSON")
         self.assertEqual(accepted, [])
+
+    def test_markdown_fenced_html_escaped_json_is_parsed(self):
+        raw = "```json\n{\n&#x20; \"summary\": \"Static sensor readings; verify the probe.\",\n" \
+              "&#x20; \"recommendations\": [{\"device\": \"fan\", \"action\": \"ON\", " \
+              "\"duration_seconds\": 10, \"confidence\": 0.6, \"rationale\": \"Test proposal.\"}]\n}```"
+        summary, accepted = self.service._parse_result(raw)
+        self.assertEqual(summary, "Static sensor readings; verify the probe.")
+        self.assertEqual(len(accepted), 1)
+        self.assertEqual(accepted[0]["device"], "fan")
+
+    def test_truncated_fenced_json_is_rejected_instead_of_persisted_as_insight(self):
+        with self.assertRaisesRegex(RuntimeError, "incomplete structured output"):
+            self.service._parse_result('```json\n{"summary":"Observations: temperature at')
+        self.assertEqual(self.insights.saved, [])
+
+    def test_provider_token_limit_response_is_not_persisted(self):
+        self.client.finish_reason = "length"
+        with self.assertRaisesRegex(RuntimeError, "incomplete response"):
+            self.service.analyze_sensors()
+        self.assertEqual(self.insights.saved, [])
 
     def test_recommendation_execution_is_claimed_once(self):
         self.service.analyze_sensors()

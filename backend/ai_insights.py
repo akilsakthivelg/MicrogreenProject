@@ -1,7 +1,9 @@
 """Read-only Gemini RAG analysis with private Supabase persistence."""
 
 import base64
+import html
 import json
+import re
 import time
 import uuid
 from datetime import datetime, timezone
@@ -200,6 +202,7 @@ class AIInsightService:
                     "url": "data:image/jpeg;base64," + base64.b64encode(image).decode("ascii")
                 }},
             ]
+        incomplete_response = False
         try:
             response = client.chat.completions.create(
                 model=self.config["model"],
@@ -207,12 +210,17 @@ class AIInsightService:
                     {"role": "system", "content": _SYSTEM_PROMPT},
                     {"role": "user", "content": content},
                 ],
+                response_format={"type": "json_object"},
                 max_tokens=700,
             )
-            result = response.choices[0].message.content
+            choice = response.choices[0]
+            incomplete_response = getattr(choice, "finish_reason", None) in {"length", "max_tokens"}
+            result = choice.message.content
         except Exception:
             # Provider exceptions can contain request metadata; keep logs and callers sanitized.
             raise RuntimeError("AI provider request failed.") from None
+        if incomplete_response:
+            raise RuntimeError("AI provider returned an incomplete response.")
         if not isinstance(result, str) or not result.strip():
             raise RuntimeError("AI provider returned an empty analysis.")
         summary, recommendations = self._parse_result(result)
@@ -222,9 +230,16 @@ class AIInsightService:
     @staticmethod
     def _parse_result(raw_result):
         """Treat model output as untrusted; keep only a narrow proposal schema."""
+        normalized = html.unescape(raw_result).strip() if isinstance(raw_result, str) else raw_result
+        if isinstance(normalized, str):
+            fenced = re.search(r"```(?:json)?\s*(.*?)\s*```", normalized, flags=re.IGNORECASE | re.DOTALL)
+            if fenced:
+                normalized = fenced.group(1).strip()
         try:
-            payload = json.loads(raw_result)
+            payload = json.loads(normalized)
         except (TypeError, ValueError):
+            if isinstance(normalized, str) and normalized.lstrip().startswith(("```", "{")):
+                raise RuntimeError("AI provider returned incomplete structured output.") from None
             return raw_result.strip(), []
         if not isinstance(payload, dict) or not isinstance(payload.get("summary"), str):
             return raw_result.strip(), []
