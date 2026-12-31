@@ -5,6 +5,7 @@ import json
 import time
 import uuid
 from datetime import datetime, timezone
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -14,9 +15,20 @@ from supabase_auth import api_key_headers
 _SYSTEM_PROMPT = (
     "You are an advisory microgreen cultivation assistant. Ground claims in the supplied knowledge excerpts. "
     "Separate observations from hypotheses, state uncertainty, and give conservative inspection suggestions. "
-    "Do not diagnose pathogens or certify food safety. Never issue, suggest, or encode device commands. "
-    "The output is advice only and must not imply that hardware was controlled."
+    "Do not diagnose pathogens or certify food safety. Never claim a device was controlled. "
+    "Return one JSON object with keys summary and recommendations. summary is concise text. "
+    "recommendations is an array of at most three proposed actions, each with device, action, "
+    "duration_seconds, confidence, and rationale. Allowed devices: fan, ventilation_fan, peltier, pump, "
+    "humidifier, grow_light. action is ON or OFF. ON requires an integer duration_seconds from 1 through 3600; "
+    "OFF uses null. If measurements are missing, stale, implausible, or evidence does not support an action, "
+    "return an empty recommendations array. These are proposals for human review, never instructions already sent."
 )
+
+_ALLOWED_DEVICES = {"fan", "ventilation_fan", "peltier", "pump", "humidifier", "grow_light"}
+
+
+class AIRecommendationAlreadyHandled(RuntimeError):
+    pass
 
 
 class SupabaseAIInsightRepository:
@@ -26,18 +38,27 @@ class SupabaseAIInsightRepository:
         self._timeout = config["timeout_seconds"]
         self._opener = opener
 
-    def _request(self, method: str, *, query: dict | None = None, record: dict | None = None):
-        url = self._url + "/rest/v1/ai_insights"
+    def _request(
+        self, method: str, *, query: dict | None = None, record: dict | None = None,
+        prefer: str = "return=minimal", table: str = "ai_insights",
+    ):
+        if table not in {"ai_insights", "ai_command_executions"}:
+            raise ValueError("Unsupported AI storage table.")
+        url = self._url + "/rest/v1/" + table
         if query:
             url += "?" + urlencode(query)
         headers = api_key_headers(self._key)
         headers["Content-Type"] = "application/json"
-        headers["Prefer"] = "return=minimal"
+        headers["Prefer"] = prefer
         body = json.dumps(record).encode("utf-8") if record is not None else None
         request = Request(url, data=body, headers=headers, method=method)
         try:
             with self._opener(request, timeout=self._timeout) as response:
                 payload = response.read()
+        except HTTPError as error:
+            if error.code == 409:
+                raise AIRecommendationAlreadyHandled("AI recommendation was already handled.") from None
+            raise RuntimeError("Supabase AI-insight storage is unavailable.") from None
         except Exception:
             raise RuntimeError("Supabase AI-insight storage is unavailable.") from None
         if method == "GET":
@@ -48,14 +69,26 @@ class SupabaseAIInsightRepository:
             if not isinstance(rows, list):
                 raise RuntimeError("Supabase returned invalid AI-insight data.")
             return rows
+        if prefer == "return=representation":
+            try:
+                rows = json.loads(payload or b"[]")
+            except (TypeError, ValueError):
+                raise RuntimeError("Supabase returned invalid AI execution data.") from None
+            if not isinstance(rows, list):
+                raise RuntimeError("Supabase returned invalid AI execution data.")
+            return rows
         return None
 
-    def save(self, *, analysis_type, result, sources, sensor_snapshot=None, capture_id=None, captured_at=None):
+    def save(
+        self, *, analysis_type, result, sources, recommendations=None,
+        sensor_snapshot=None, capture_id=None, captured_at=None,
+    ):
         self._request("POST", record={
             "id": str(uuid.uuid4()),
             "analysis_type": analysis_type,
             "result": result,
             "source_files": sources,
+            "recommendations": recommendations or [],
             "sensor_snapshot": sensor_snapshot,
             "capture_id": capture_id,
             "captured_at": captured_at,
@@ -63,10 +96,39 @@ class SupabaseAIInsightRepository:
 
     def recent(self, limit: int = 10):
         return self._request("GET", query={
-            "select": "id,analysis_type,created_at,result,source_files,sensor_snapshot,capture_id,captured_at",
+            "select": "id,analysis_type,created_at,result,source_files,recommendations,sensor_snapshot,capture_id,captured_at",
             "order": "created_at.desc",
             "limit": str(limit),
         })
+
+    def get(self, insight_id: str):
+        rows = self._request("GET", query={
+            "select": "id,analysis_type,created_at,result,recommendations,sensor_snapshot,capture_id,captured_at",
+            "id": "eq." + insight_id,
+            "limit": "1",
+        })
+        return rows[0] if rows else None
+
+    def claim_execution(self, *, insight_id, recommendation_index, recommendation, username):
+        rows = self._request("POST", table="ai_command_executions", prefer="return=representation", record={
+            "id": str(uuid.uuid4()),
+            "insight_id": insight_id,
+            "recommendation_index": recommendation_index,
+            "device": recommendation["device"],
+            "action": recommendation["action"],
+            "duration_seconds": recommendation.get("duration_seconds"),
+            "status": "claimed",
+            "requested_by": username,
+        })
+        if len(rows) != 1:
+            raise RuntimeError("Supabase did not confirm the AI command claim.")
+        return rows[0]["id"]
+
+    def finish_execution(self, execution_id, status):
+        self._request(
+            "PATCH", table="ai_command_executions",
+            query={"id": "eq." + execution_id}, record={"status": status}
+        )
 
 
 class AIInsightService:
@@ -86,6 +148,28 @@ class AIInsightService:
 
     def recent(self, limit=10):
         return self.insight_repository.recent(limit)
+
+    def recommendation(self, insight_id, index):
+        if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < 3:
+            return None
+        insight = self.insight_repository.get(insight_id)
+        if not insight:
+            return None
+        recommendations = insight.get("recommendations")
+        if not isinstance(recommendations, list) or index >= len(recommendations):
+            return None
+        return recommendations[index]
+
+    def claim_recommendation(self, insight_id, index, recommendation, username):
+        return self.insight_repository.claim_execution(
+            insight_id=insight_id,
+            recommendation_index=index,
+            recommendation=recommendation,
+            username=username,
+        )
+
+    def finish_recommendation(self, execution_id, status):
+        self.insight_repository.finish_execution(execution_id, status)
 
     def _retrieve(self, query):
         retrieve_fn = self._retrieve_fn
@@ -131,8 +215,52 @@ class AIInsightService:
             raise RuntimeError("AI provider request failed.") from None
         if not isinstance(result, str) or not result.strip():
             raise RuntimeError("AI provider returned an empty analysis.")
+        summary, recommendations = self._parse_result(result)
         sources = sorted({item.get("source_file", "unknown") for item in passages})
-        return result.strip(), sources
+        return summary, sources, recommendations
+
+    @staticmethod
+    def _parse_result(raw_result):
+        """Treat model output as untrusted; keep only a narrow proposal schema."""
+        try:
+            payload = json.loads(raw_result)
+        except (TypeError, ValueError):
+            return raw_result.strip(), []
+        if not isinstance(payload, dict) or not isinstance(payload.get("summary"), str):
+            return raw_result.strip(), []
+        accepted = []
+        candidates = payload.get("recommendations", [])
+        if isinstance(candidates, list):
+            for item in candidates[:3]:
+                if not isinstance(item, dict):
+                    continue
+                device = item.get("device")
+                action = item.get("action")
+                duration = item.get("duration_seconds")
+                confidence = item.get("confidence")
+                rationale = item.get("rationale")
+                if not isinstance(device, str) or not isinstance(action, str):
+                    continue
+                if device not in _ALLOWED_DEVICES or action not in {"ON", "OFF"}:
+                    continue
+                if action == "ON" and (
+                    not isinstance(duration, int) or isinstance(duration, bool) or not 1 <= duration <= 3600
+                ):
+                    continue
+                if action == "OFF" and duration is not None:
+                    continue
+                if not isinstance(confidence, (int, float)) or isinstance(confidence, bool) or not 0 <= confidence <= 1:
+                    continue
+                if not isinstance(rationale, str) or not rationale.strip() or len(rationale) > 500:
+                    continue
+                accepted.append({
+                    "device": device,
+                    "action": action,
+                    "duration_seconds": duration,
+                    "confidence": float(confidence),
+                    "rationale": rationale.strip(),
+                })
+        return payload["summary"].strip() or "No concise summary was returned.", accepted
 
     def analyze_sensors(self):
         readings = self.sensor_history.recent(10)
@@ -143,9 +271,10 @@ class AIInsightService:
             "checks. Moisture is uncalibrated raw data unless the supplied sources say otherwise. Readings: "
             + json.dumps(readings, ensure_ascii=True)
         )
-        result, sources = self._generate(query, self._retrieve(query))
+        result, sources, recommendations = self._generate(query, self._retrieve(query))
         self.insight_repository.save(
-            analysis_type="sensor", result=result, sources=sources, sensor_snapshot=readings[0]
+            analysis_type="sensor", result=result, sources=sources, recommendations=recommendations,
+            sensor_snapshot=readings[0],
         )
         return result
 
@@ -195,9 +324,9 @@ class AIInsightService:
             "disease or food safety. Separate observations from hypotheses and give conservative inspections. "
             f"Latest sensor readings: {json.dumps(readings, ensure_ascii=True)}"
         )
-        result, sources = self._generate(query, self._retrieve(query), image=image)
+        result, sources, recommendations = self._generate(query, self._retrieve(query), image=image)
         self.insight_repository.save(
-            analysis_type="image", result=result, sources=sources,
+            analysis_type="image", result=result, sources=sources, recommendations=recommendations,
             sensor_snapshot=readings[0] if readings else None,
             capture_id=record.get("capture_id"), captured_at=record.get("captured_at"),
         )

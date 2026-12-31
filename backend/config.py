@@ -103,6 +103,8 @@ def load_settings(environ: Mapping[str, str] | None = None) -> dict:
     enable_supabase_command_history = _bool_value(source, "ENABLE_SUPABASE_COMMAND_HISTORY", False)
     enable_ai_analysis = _bool_value(source, "ENABLE_AI_ANALYSIS", False)
     enable_ai_scheduler = _bool_value(source, "ENABLE_AI_SCHEDULER", False)
+    enable_ai_command_approvals = _bool_value(source, "ENABLE_AI_COMMAND_APPROVALS", False)
+    ai_command_max_duration = _bounded_int(source, "AI_COMMAND_MAX_DURATION_SECONDS", 0, 0, 3600)
     enable_mqtt = _bool_value(source, "ENABLE_MQTT_INGESTION", False)
     enable_scheduler = _bool_value(source, "ENABLE_SCHEDULER", False)
     enable_commands = _bool_value(source, "ENABLE_DEVICE_COMMANDS", False)
@@ -198,6 +200,14 @@ def load_settings(environ: Mapping[str, str] | None = None) -> dict:
 
     if enable_ai_scheduler and not enable_ai_analysis:
         raise RuntimeError("ENABLE_AI_SCHEDULER requires ENABLE_AI_ANALYSIS=true.")
+    if enable_ai_command_approvals and not enable_ai_analysis:
+        raise RuntimeError("ENABLE_AI_COMMAND_APPROVALS requires ENABLE_AI_ANALYSIS=true.")
+    if enable_ai_command_approvals and not enable_commands:
+        raise RuntimeError("ENABLE_AI_COMMAND_APPROVALS requires ENABLE_DEVICE_COMMANDS=true.")
+    if enable_ai_command_approvals and ai_command_max_duration < 1:
+        raise RuntimeError(
+            "AI_COMMAND_MAX_DURATION_SECONDS must be set before enabling AI command approvals."
+        )
     ai_api_key = source.get("MODEL_API_KEY", "").strip()
     ai_model = source.get("AI_MODEL", "gemini-3.8-flash").strip()
     ai_base_url = source.get(
@@ -255,6 +265,8 @@ def load_settings(environ: Mapping[str, str] | None = None) -> dict:
         "enable_supabase_command_history": enable_supabase_command_history,
         "enable_ai_analysis": enable_ai_analysis,
         "enable_ai_scheduler": enable_ai_scheduler,
+        "enable_ai_command_approvals": enable_ai_command_approvals,
+        "ai_command_max_duration_seconds": ai_command_max_duration,
         "enable_mqtt_ingestion": enable_mqtt,
         "enable_scheduler": enable_scheduler,
         "enable_device_commands": enable_commands,

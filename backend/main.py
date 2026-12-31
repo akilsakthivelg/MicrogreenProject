@@ -22,7 +22,7 @@ from camera_storage import create_camera_storage
 from camera_metadata import capture_metadata, create_capture_repository
 from sensor_history import create_sensor_history
 from supabase_command_history import create_command_history
-from ai_insights import create_ai_service
+from ai_insights import AIRecommendationAlreadyHandled, create_ai_service
 from ai_scheduler import start_ai_scheduler, stop_ai_scheduler
 from database import (
     get_command_history,
@@ -211,6 +211,7 @@ def login(credentials: LoginRequest, request: Request):
         "username": session.username,
         "role": session.role,
         "can_control": settings["enable_device_commands"] and session.role == "admin",
+        "can_approve_ai": settings.get("enable_ai_command_approvals", False) and session.role == "admin",
         "csrf_token": session.csrf_token,
     })
     response.set_cookie(
@@ -237,6 +238,7 @@ def get_auth_session(request: Request):
         "username": session.username,
         "role": session.role,
         "can_control": settings["enable_device_commands"] and session.role == "admin",
+        "can_approve_ai": settings.get("enable_ai_command_approvals", False) and session.role == "admin",
         "csrf_token": session.csrf_token,
     }
 
@@ -347,11 +349,84 @@ def command(request: CommandRequest, http_request: Request):
     if request.duration is not None and request.duration <= 0:
         raise HTTPException(status_code=400, detail="Duration must be greater than 0")
     command_data = send_command(request.device, request.action, request.duration)
-    if settings.get("enable_supabase_command_history"):
-        http_request.app.state.command_history.save(request.device, request.action, request.duration, "manual")
-    elif settings["enable_database"]:
-        save_command(request.device, request.action, request.duration, "manual")
+    _record_command_history(http_request, request.device, request.action, request.duration, "manual")
     return {"success": True, "message": "Command sent successfully", "command": command_data}
+
+
+def _record_command_history(http_request: Request, device: str, action: str, duration: int | None, source: str):
+    settings = http_request.app.state.settings
+    if settings.get("enable_supabase_command_history"):
+        http_request.app.state.command_history.save(device, action, duration, source)
+    elif settings["enable_database"]:
+        save_command(device, action, duration, source)
+
+
+@app.post("/ai/insights/{insight_id}/recommendations/{recommendation_index}/approve")
+def approve_ai_recommendation(
+    insight_id: str, recommendation_index: int, request: Request
+):
+    settings = request.app.state.settings
+    session = request.state.auth_session
+    if request.app.state.test_mode or not settings.get("enable_ai_command_approvals"):
+        raise HTTPException(status_code=503, detail="AI command approvals are disabled")
+    if not settings["enable_device_commands"]:
+        raise HTTPException(status_code=503, detail="Device commands are disabled")
+    if session is None or session.role != "admin":
+        raise HTTPException(status_code=403, detail="Device-control permission is required")
+    try:
+        insight_id = str(uuid.UUID(insight_id))
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(status_code=404, detail="AI recommendation not found") from None
+    service = request.app.state.ai_service
+    if service is None:
+        raise HTTPException(status_code=503, detail="AI recommendations are unavailable")
+    try:
+        recommendation = service.recommendation(insight_id, recommendation_index)
+    except RuntimeError:
+        raise HTTPException(status_code=503, detail="AI recommendations are unavailable") from None
+    if not isinstance(recommendation, dict):
+        raise HTTPException(status_code=404, detail="AI recommendation not found")
+    device = recommendation.get("device")
+    action = recommendation.get("action")
+    duration = recommendation.get("duration_seconds")
+    allowed_devices = {"fan", "ventilation_fan", "peltier", "pump", "humidifier", "grow_light"}
+    if not isinstance(device, str) or not isinstance(action, str):
+        raise HTTPException(status_code=422, detail="AI recommendation is invalid")
+    if device not in allowed_devices or action not in {"ON", "OFF"}:
+        raise HTTPException(status_code=422, detail="AI recommendation is invalid")
+    if action == "ON" and (
+        not isinstance(duration, int)
+        or isinstance(duration, bool)
+        or not 1 <= duration <= settings["ai_command_max_duration_seconds"]
+    ):
+        raise HTTPException(status_code=422, detail="AI recommendation exceeds the configured duration limit")
+    if action == "OFF" and duration is not None:
+        raise HTTPException(status_code=422, detail="AI recommendation is invalid")
+
+    try:
+        execution_id = service.claim_recommendation(
+            insight_id, recommendation_index, recommendation, session.username
+        )
+    except AIRecommendationAlreadyHandled:
+        raise HTTPException(status_code=409, detail="This AI recommendation was already handled") from None
+    except RuntimeError:
+        raise HTTPException(status_code=503, detail="AI recommendation storage is unavailable") from None
+
+    try:
+        command_data = send_command(device, action, duration)
+    except Exception:
+        try:
+            service.finish_recommendation(execution_id, "failed")
+        except RuntimeError:
+            pass
+        raise HTTPException(status_code=503, detail="The approved command could not be sent") from None
+    try:
+        _record_command_history(request, device, action, duration, "ai_approved")
+        service.finish_recommendation(execution_id, "sent")
+    except RuntimeError:
+        logger.warning("ai_approved_command_audit_failed")
+        raise HTTPException(status_code=503, detail="Command was sent but its audit record needs review") from None
+    return {"success": True, "message": "Approved command sent", "command": command_data}
 
 
 @app.get("/history/sensors")

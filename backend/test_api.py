@@ -531,6 +531,75 @@ class AuthenticationApiTests(unittest.TestCase):
             self.assertEqual(response.status_code, 403)
             publish.assert_not_called()
 
+    def test_ai_recommendation_requires_explicit_gate_and_admin_approval(self):
+        manager = app.state.auth_manager
+        previous_role = manager.role
+        previous_service = app.state.ai_service
+        manager.role = "admin"
+
+        class FakeAIService:
+            def __init__(self, recommendation):
+                self.recommendation_value = recommendation
+                self.claimed = None
+                self.finished = None
+
+            def recommendation(self, _insight_id, _index):
+                return self.recommendation_value
+
+            def claim_recommendation(self, *args):
+                self.claimed = args
+                return "dummy-execution-id"
+
+            def finish_recommendation(self, execution_id, status):
+                self.finished = (execution_id, status)
+
+        try:
+            with allow_dummy_password(manager), test_client(test_mode=False) as client:
+                self.assertEqual(submit_login(client).status_code, 200)
+                csrf = client.get("/auth/session").json()["csrf_token"]
+                path = f"/ai/insights/{TEST_REQUEST_ID}/recommendations/0/approve"
+                headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+                with patch.dict(app.state.settings, {
+                    "enable_device_commands": True,
+                    "enable_ai_command_approvals": False,
+                    "ai_command_max_duration_seconds": 30,
+                }), patch("main.send_command") as publish:
+                    response = client.post(path, headers=headers)
+                self.assertEqual(response.status_code, 503)
+                publish.assert_not_called()
+
+                fake_service = FakeAIService({
+                    "device": "pump", "action": "ON", "duration_seconds": 8,
+                    "confidence": 0.9, "rationale": "Dummy test recommendation.",
+                })
+                app.state.ai_service = fake_service
+                with patch.dict(app.state.settings, {
+                    "enable_device_commands": True,
+                    "enable_ai_command_approvals": True,
+                    "ai_command_max_duration_seconds": 30,
+                }), patch("main.send_command", return_value={"device": "pump", "action": "ON", "duration": 8}) as publish, patch(
+                    "main._record_command_history"
+                ) as history:
+                    response = client.post(path, headers=headers)
+                self.assertEqual(response.status_code, 200)
+                publish.assert_called_once_with("pump", "ON", 8)
+                history.assert_called_once()
+                self.assertEqual(history.call_args.args[1:], ("pump", "ON", 8, "ai_approved"))
+                self.assertEqual(fake_service.finished, ("dummy-execution-id", "sent"))
+
+                fake_service.recommendation_value["duration_seconds"] = 31
+                with patch.dict(app.state.settings, {
+                    "enable_device_commands": True,
+                    "enable_ai_command_approvals": True,
+                    "ai_command_max_duration_seconds": 30,
+                }), patch("main.send_command") as publish:
+                    response = client.post(path, headers=headers)
+                self.assertEqual(response.status_code, 422)
+                publish.assert_not_called()
+        finally:
+            manager.role = previous_role
+            app.state.ai_service = previous_service
+
     def test_login_brute_force_limit(self):
         manager = app.state.auth_manager
         with patch.object(manager, "verify_credentials", return_value=False) as verify, test_client() as client:

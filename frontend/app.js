@@ -3,6 +3,7 @@ const API_BASE_URL = (configuredApiUrl || (window.location.protocol === "file:" 
 const API_ORIGIN = `${API_BASE_URL}`;
 let csrfToken = null;
 let refreshTimersStarted = false;
+let currentSession = null;
 
 async function apiFetch(path, options = {}) {
     const headers = new Headers(options.headers || {});
@@ -31,6 +32,7 @@ function showLogin(message = "") {
 }
 
 function showDashboard(session) {
+    currentSession = session;
     document.getElementById("loginPanel").hidden = true;
     document.getElementById("dashboard").hidden = false;
     const buttons = document.querySelectorAll(".device-toggle");
@@ -243,10 +245,52 @@ async function loadAIInsights() {
             sources.className = "ai-insight-sources";
             sources.textContent = `Knowledge sources: ${(row.source_files || []).join(", ") || "none"}`;
             article.append(heading, result, sources);
+            if (Array.isArray(row.recommendations)) {
+                row.recommendations.forEach((recommendation, index) => {
+                    if (!recommendation || typeof recommendation !== "object") return;
+                    const proposal = document.createElement("div");
+                    proposal.className = "ai-action-proposal";
+                    const details = document.createElement("p");
+                    const duration = recommendation.action === "ON"
+                        ? ` for ${Number(recommendation.duration_seconds)} seconds`
+                        : "";
+                    details.textContent = `Proposed: ${recommendation.device} ${recommendation.action}${duration}. ${recommendation.rationale || ""} Confidence: ${Math.round(Number(recommendation.confidence || 0) * 100)}%.`;
+                    proposal.appendChild(details);
+                    if (currentSession?.can_approve_ai) {
+                        const approve = document.createElement("button");
+                        approve.type = "button";
+                        approve.textContent = "Review and send command";
+                        approve.addEventListener("click", () => approveAIRecommendation(row.id, index, recommendation, approve));
+                        proposal.appendChild(approve);
+                    } else {
+                        const note = document.createElement("small");
+                        note.textContent = "Proposal only; authenticated admin approval and the AI command gate are required to send it.";
+                        proposal.appendChild(note);
+                    }
+                    article.appendChild(proposal);
+                });
+            }
             container.appendChild(article);
         });
     } catch (_) {
         container.textContent = "AI insights are temporarily unavailable.";
+    }
+}
+
+async function approveAIRecommendation(insightId, index, recommendation, button) {
+    const duration = recommendation.action === "ON" ? ` for ${recommendation.duration_seconds} seconds` : "";
+    if (!window.confirm(`Send approved command: ${recommendation.device} ${recommendation.action}${duration}?\n\n${recommendation.rationale || "Review the current readings and plant first."}`)) return;
+    button.disabled = true;
+    try {
+        const path = `/ai/insights/${encodeURIComponent(insightId)}/recommendations/${index}/approve`;
+        const response = await apiFetch(path, { method: "POST" });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.detail || "The command was not sent.");
+        button.textContent = "Command sent";
+        await Promise.all([loadStatus(), loadCommandHistory()]);
+    } catch (error) {
+        button.disabled = false;
+        alert(error.message || "The command was not sent.");
     }
 }
 

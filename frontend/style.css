@@ -415,3 +415,13 @@ td {
     color: #52615a;
     font-size: 0.85rem;
 }
+
+.ai-action-proposal {
+    border-top: 1px solid #d9e5d9;
+    margin-top: 0.75rem;
+    padding-top: 0.5rem;
+}
+
+.ai-action-proposal button {
+    margin-top: 0.25rem;
+}

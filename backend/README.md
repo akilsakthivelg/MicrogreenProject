@@ -1,6 +1,6 @@
 # Red Amaranthus RAG analysis
 
-This is advisory analysis, not a validated cultivation recipe. It retrieves context from the versioned knowledge files, calls Gemini through its OpenAI-compatible API, and stores results privately in Supabase. It never sends relay or device-control commands. Scheduled image analysis requests a camera capture only.
+This is advisory analysis, not a validated cultivation recipe. It retrieves context from the versioned knowledge files, calls Gemini through its OpenAI-compatible API, and stores results privately in Supabase. Scheduled analysis never sends relay commands. Optional structured proposals can be sent only by a signed-in admin after explicit approval and a separately enabled safety gate.
 
 ## Install
 Activate the project environment and install the canonical dependencies from `backend/`:

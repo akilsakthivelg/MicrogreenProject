@@ -18,7 +18,7 @@ The intended system connects environmental sensing and device status to a dashbo
 - A versioned initial MySQL schema migration. It has **not** been applied automatically.
 - Authenticated camera capture/status APIs, a recent-image gallery, upload validation, private Supabase Storage with persistent PostgreSQL metadata, and local/S3-compatible development adapters.
 - Markdown crop, cultivation, safety, and evidence knowledge documents.
-- Read-only RAG analysis using the project knowledge files, Gemini-compatible inference, scheduled Supabase insight storage, and a dashboard insights panel. The analysis scheduler is opt-in and independent of device-control scheduling.
+- RAG analysis using the project knowledge files, Gemini-compatible inference, scheduled Supabase insight storage, and a dashboard insights panel. AI actuator proposals require a separate disabled-by-default gate and explicit authenticated admin approval.
 - Offline backend test modules. Their presence is not a claim that hardware or cloud integration has been tested.
 
 ### Not included or not verified
@@ -159,7 +159,7 @@ The committed FastAPI application defines these routes:
 | `POST` | `/camera/upload` | Separate camera-upload token |
 | `GET` | `/camera/latest`, `/camera/history`, `/camera/images/{filename}` | Dashboard-authenticated image access |
 
-Camera upload authentication does not grant access to dashboard routes. Device commands remain disabled unless `ENABLE_DEVICE_COMMANDS` is explicitly enabled and the required authorization and service configuration are satisfied. Scheduler startup is separately controlled and remains disabled by default.
+Camera upload authentication does not grant access to dashboard routes. Device commands remain disabled unless `ENABLE_DEVICE_COMMANDS` is explicitly enabled and the required authorization and service configuration are satisfied. AI proposals do not execute automatically; AI command approvals are separately disabled by default and require a bench-tested duration cap.
 
 ## RAG analysis
 
@@ -169,7 +169,7 @@ RAG dependencies are part of the root runtime requirements. From `backend/`, the
 python -m pip install -r requirements-rag.txt
 ```
 
-RAG analysis uses the Markdown files under `backend/knowledge`, a local ChromaDB index, and the Gemini API. `MODEL_API_KEY` is backend-only; the frontend never receives it. Sensor readings and camera images are sent to Google when analysis runs. The index is generated during deployment and `backend/data/chroma_db/` is ignored by Git. AI output is advisory, can be wrong, and never issues device commands. See [`backend/CLOUD_DEPLOYMENT.md`](backend/CLOUD_DEPLOYMENT.md) for Render setup and scheduling limitations.
+RAG analysis uses the Markdown files under `backend/knowledge`, a local ChromaDB index, and the Gemini API. `MODEL_API_KEY` is backend-only; the frontend never receives it. Sensor readings and camera images are sent to Google when analysis runs. The index is generated during deployment and `backend/data/chroma_db/` is ignored by Git. AI output can be wrong; proposed commands require an authenticated admin approval and remain disabled until a duration cap is configured. See [`backend/CLOUD_DEPLOYMENT.md`](backend/CLOUD_DEPLOYMENT.md) for Render setup and scheduling limitations.
 
 ## Offline tests
 

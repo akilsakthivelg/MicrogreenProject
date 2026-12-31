@@ -23,7 +23,13 @@ class FakeResponse:
 
 
 class FakeClient:
-    def __init__(self, result="Advisory suggestion: check the readings."):
+    def __init__(self, result=None):
+        if result is None:
+            result = (
+                '{"summary":"Advisory suggestion: check the readings.","recommendations":['
+                '{"device":"fan","action":"ON","duration_seconds":12,"confidence":0.8,'
+                '"rationale":"Dummy test proposal."}]}'
+            )
         self.result = result
         self.kwargs = None
         self.chat = SimpleNamespace(
@@ -72,8 +78,18 @@ class FakeInsights:
     def recent(self, limit):
         return self.saved[-limit:]
 
+    def get(self, _insight_id):
+        return self.saved[-1] if self.saved else None
 
-def make_client(result="Advisory suggestion: check the readings."):
+    def claim_execution(self, **kwargs):
+        self.claimed = kwargs
+        return "dummy-execution-id"
+
+    def finish_execution(self, execution_id, status):
+        self.finished = (execution_id, status)
+
+
+def make_client(result=None):
     return FakeClient(result)
 
 
@@ -95,7 +111,8 @@ class AIInsightTests(unittest.TestCase):
         self.assertEqual(result, "Advisory suggestion: check the readings.")
         self.assertEqual(self.insights.saved[0]["analysis_type"], "sensor")
         self.assertEqual(self.insights.saved[0]["sources"], ["crop-notes.md"])
-        self.assertIn("never issue", self.client.kwargs["messages"][0]["content"].lower())
+        self.assertEqual(self.insights.saved[0]["recommendations"][0]["device"], "fan")
+        self.assertIn("return one json object", self.client.kwargs["messages"][0]["content"].lower())
 
     def test_image_capture_analysis_uses_mqtt_camera_only_and_embeds_jpeg(self):
         def send_capture(request_id):
@@ -112,6 +129,32 @@ class AIInsightTests(unittest.TestCase):
         message = self.client.kwargs["messages"][1]["content"]
         self.assertEqual(message[1]["type"], "image_url")
         self.assertTrue(message[1]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+
+    def test_model_recommendations_are_reduced_to_allowlisted_bounded_fields(self):
+        raw = '{"summary":"Check canopy.","recommendations":[' \
+              '{"device":"pump","action":"ON","duration_seconds":15,"confidence":0.7,"rationale":"Valid."},' \
+              '{"device":"shell","action":"ON","duration_seconds":15,"confidence":0.9,"rationale":"Invalid device."},' \
+              '{"device":"fan","action":"ON","duration_seconds":3601,"confidence":0.9,"rationale":"Too long."}]}'
+        summary, accepted = self.service._parse_result(raw)
+        self.assertEqual(summary, "Check canopy.")
+        self.assertEqual(len(accepted), 1)
+        self.assertEqual(accepted[0]["device"], "pump")
+
+    def test_invalid_model_json_remains_text_and_has_no_commands(self):
+        summary, accepted = self.service._parse_result("not valid JSON")
+        self.assertEqual(summary, "not valid JSON")
+        self.assertEqual(accepted, [])
+
+    def test_recommendation_execution_is_claimed_once(self):
+        self.service.analyze_sensors()
+        recommendation = self.service.recommendation("dummy-insight", 0)
+        self.assertEqual(recommendation["device"], "fan")
+        execution_id = self.service.claim_recommendation(
+            "dummy-insight", 0, recommendation, "dummy-admin"
+        )
+        self.service.finish_recommendation(execution_id, "sent")
+        self.assertEqual(self.insights.claimed["recommendation_index"], 0)
+        self.assertEqual(self.insights.finished, ("dummy-execution-id", "sent"))
 
     def test_supabase_repository_keeps_key_in_headers_and_reads_recent_results(self):
         import json
@@ -133,6 +176,43 @@ class AIInsightTests(unittest.TestCase):
         self.assertEqual(seen[0].get_header("Apikey"), "dummy-key")
         self.assertNotIn("dummy-key", seen[0].full_url)
 
+    def test_execution_claims_use_private_execution_table(self):
+        import json
+        seen = []
+
+        def fake_open(request, timeout):
+            seen.append(request)
+            return FakeResponse(json.dumps([{"id": "dummy-execution-id"}]).encode())
+
+        repository = SupabaseAIInsightRepository({
+            "url": "https://dummy-project.supabase.co", "service_role_key": "dummy-key", "timeout_seconds": 5,
+        }, opener=fake_open)
+        execution_id = repository.claim_execution(
+            insight_id="dummy-insight-id", recommendation_index=0,
+            recommendation={"device": "pump", "action": "ON", "duration_seconds": 5},
+            username="dummy-admin",
+        )
+        repository.finish_execution(execution_id, "sent")
+        self.assertTrue(all("/rest/v1/ai_command_executions" in request.full_url for request in seen))
+        self.assertEqual([request.method for request in seen], ["POST", "PATCH"])
+
+    def test_duplicate_execution_claim_is_reported_without_retrying_publish(self):
+        from urllib.error import HTTPError
+        from ai_insights import AIRecommendationAlreadyHandled
+
+        def duplicate_open(_request, timeout):
+            raise HTTPError("https://dummy-project.supabase.co", 409, "Conflict", {}, None)
+
+        repository = SupabaseAIInsightRepository({
+            "url": "https://dummy-project.supabase.co", "service_role_key": "dummy-key", "timeout_seconds": 5,
+        }, opener=duplicate_open)
+        with self.assertRaises(AIRecommendationAlreadyHandled):
+            repository.claim_execution(
+                insight_id="dummy-insight-id", recommendation_index=0,
+                recommendation={"device": "pump", "action": "ON", "duration_seconds": 5},
+                username="dummy-admin",
+            )
+
     def test_ai_flags_fail_closed_and_require_model_key(self):
         base = {
             "PUBLIC_DEPLOYMENT": "false", "AUTH_USERNAME": "test-user",
@@ -152,6 +232,14 @@ class AIInsightTests(unittest.TestCase):
         self.assertIn("enable row level security", sql)
         self.assertIn("revoke all on public.ai_insights from anon, authenticated, public", sql)
         self.assertIn("grant select, insert on public.ai_insights to service_role", sql)
+
+    def test_ai_command_approval_migration_is_private_and_one_time(self):
+        sql = (Path(__file__).parent / "migrations" / "006_ai_command_approvals.sql").read_text().lower()
+        self.assertIn("add column if not exists recommendations jsonb", sql)
+        self.assertIn("unique (insight_id, recommendation_index)", sql)
+        self.assertIn("enable row level security", sql)
+        self.assertIn("revoke all on public.ai_command_executions from anon, authenticated, public", sql)
+        self.assertIn("grant select, insert, update on public.ai_command_executions to service_role", sql)
 
     def test_ai_scheduler_is_distinct_opt_in_and_uses_requested_intervals(self):
         with patch.object(scheduler, "add_job") as add_job, patch.object(scheduler, "start") as start:

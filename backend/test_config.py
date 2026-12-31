@@ -25,6 +25,8 @@ class ConfigLoadingTests(unittest.TestCase):
         self.assertFalse(settings["enable_mqtt_ingestion"])
         self.assertFalse(settings["enable_scheduler"])
         self.assertFalse(settings["enable_device_commands"])
+        self.assertFalse(settings["enable_ai_command_approvals"])
+        self.assertEqual(settings["ai_command_max_duration_seconds"], 0)
         self.assertFalse(settings["public_deployment"])
         self.assertEqual(settings["cors_origins"], ["https://dashboard.example.invalid"])
 
@@ -145,6 +147,23 @@ class ConfigLoadingTests(unittest.TestCase):
                 "MQTT_PORT": "8883", "MQTT_USERNAME": "user", "MQTT_PASSWORD": "dummy",
                 "ENABLE_DEVICE_COMMANDS": "true",
             }))
+
+    def test_ai_command_approvals_fail_closed_without_analysis_control_or_duration_cap(self):
+        with self.assertRaisesRegex(RuntimeError, "requires ENABLE_AI_ANALYSIS"):
+            load_settings(private_settings(ENABLE_AI_COMMAND_APPROVALS="true"))
+        with self.assertRaisesRegex(RuntimeError, "requires ENABLE_DEVICE_COMMANDS"):
+            load_settings(private_settings(
+                ENABLE_AI_ANALYSIS="true",
+                ENABLE_AI_COMMAND_APPROVALS="true",
+                MODEL_API_KEY="dummy-test-key",
+            ))
+        with self.assertRaisesRegex(RuntimeError, "AI_COMMAND_MAX_DURATION_SECONDS"):
+            load_settings(private_settings(
+                ENABLE_AI_ANALYSIS="true",
+                ENABLE_DEVICE_COMMANDS="true",
+                ENABLE_AI_COMMAND_APPROVALS="true",
+                AUTH_ROLE="admin",
+            ))
 
     def test_cors_wildcard_and_invalid_upload_limit_are_rejected(self):
         with self.assertRaisesRegex(RuntimeError, "CORS_ORIGINS"):
