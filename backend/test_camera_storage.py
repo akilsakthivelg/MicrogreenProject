@@ -22,6 +22,7 @@ class FakePaginator:
     def paginate(self, **kwargs):
         return [{"Contents": [
             {"Key": "camera/one.jpg", "LastModified": datetime(2025, 1, 1, tzinfo=timezone.utc)},
+            {"Key": "camera/newer.jpg", "LastModified": datetime(2025, 1, 2, tzinfo=timezone.utc)},
             {"Key": "camera/ignore.txt", "LastModified": datetime(2025, 1, 2, tzinfo=timezone.utc)},
         ]}]
 
@@ -38,6 +39,9 @@ class FakeS3:
     def get_object(self, Bucket, Key):
         self.body = FakeBody(self.objects[Key])
         return {"Body": self.body}
+
+    def head_object(self, Bucket, Key):
+        return {"Metadata": self.put_args.get("Metadata", {})}
 
     def get_paginator(self, operation):
         if operation != "list_objects_v2":
@@ -65,15 +69,30 @@ class CameraStorageTests(unittest.TestCase):
     def test_s3_adapter_saves_lists_and_reads_without_public_acl_or_url(self):
         client = FakeS3()
         storage = S3CameraStorage({"bucket": "private-test", "prefix": "camera"}, client=client)
-        saved = storage.save("capture.jpg", b"jpeg")
+        request_id = "123e4567-e89b-42d3-a456-426614174000"
+        saved = storage.save("capture.jpg", b"jpeg", request_id=request_id)
         self.assertEqual(saved.filename, "capture.jpg")
+        self.assertEqual(saved.request_id, request_id)
         self.assertEqual(client.put_args["Key"], "camera/capture.jpg")
         self.assertNotIn("ACL", client.put_args)
+        self.assertEqual(client.put_args["Metadata"], {"request_id": request_id})
         self.assertEqual(storage.read("capture.jpg"), b"jpeg")
         self.assertTrue(client.body.closed)
         images = storage.list_images()
-        self.assertEqual([image.filename for image in images], ["one.jpg"])
+        self.assertEqual([image.filename for image in images], ["newer.jpg", "one.jpg"])
+        self.assertEqual(images[0].request_id, request_id)
         self.assertFalse(hasattr(storage, "public_url"))
+
+    def test_local_adapter_persists_request_metadata_in_private_sidecar(self):
+        request_id = "123e4567-e89b-42d3-a456-426614174000"
+        storage = LocalCameraStorage("offline-camera-storage-test")
+        with patch.object(Path, "mkdir"), patch.object(Path, "write_bytes") as image_write, patch.object(
+            Path, "write_text"
+        ) as metadata_write:
+            saved = storage.save("capture.jpg", b"jpeg", request_id=request_id)
+        self.assertEqual(saved.request_id, request_id)
+        image_write.assert_called_once_with(b"jpeg")
+        metadata_write.assert_called_once_with('{"request_id": "123e4567-e89b-42d3-a456-426614174000"}', encoding="utf-8")
 
 
 if __name__ == "__main__":

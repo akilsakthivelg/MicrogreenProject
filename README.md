@@ -16,9 +16,9 @@ The intended system connects environmental sensing and device status to a dashbo
 - An HTML, CSS, and JavaScript dashboard served by FastAPI at `/`, `/style.css`, and `/app.js`. The login page and assets are public; application data and API routes remain protected.
 - MQTT and MySQL client modules with environment-based configuration.
 - A versioned initial MySQL schema migration. It has **not** been applied automatically.
-- Camera upload authentication, upload validation, and local and S3-compatible storage adapters. Cloud storage is not configured here.
+- Authenticated camera capture/status APIs, a recent-image gallery, upload validation, private Supabase Storage with persistent PostgreSQL metadata, and local/S3-compatible development adapters.
 - Markdown crop, cultivation, safety, and evidence knowledge documents.
-- Optional RAG modules and Muse API example scripts, with separate dependencies.
+- RAG analysis using the project knowledge files, Gemini-compatible inference, scheduled Supabase insight storage, and a dashboard insights panel. AI actuator proposals require a separate disabled-by-default gate and explicit authenticated admin approval.
 - Offline backend test modules. Their presence is not a claim that hardware or cloud integration has been tested.
 
 ### Not included or not verified
@@ -26,7 +26,7 @@ The intended system connects environmental sensing and device status to a dashbo
 - ESP32 controller and ESP32-CAM firmware are absent from the committed repository.
 - No end-to-end camera, sensor, actuator, or deployment workflow is verified here.
 - The MySQL migration is provided for review; it must be applied deliberately to the intended database.
-- The RAG example code is not exposed as a FastAPI analysis route and has not been validated as a cultivation recommendation system.
+- AI-generated cultivation guidance has not been validated as an agronomic recommendation system; it is advisory and must not control hardware.
 - No production hosting, persistent cloud storage, or public deployment is configured.
 
 ## Architecture
@@ -58,7 +58,7 @@ This shows the intended system boundaries, not a claim that every connection has
 | History database | MySQL Connector/Python and SQL migration |
 | Dashboard | HTML, CSS, JavaScript |
 | Authentication | Session-based components and Argon2id password-hash validation |
-| Camera storage | Local adapter and optional S3-compatible adapter |
+| Camera storage | Private Supabase Storage and persistent capture metadata (manual SQL setup required); local/S3-compatible adapters also remain |
 | Optional RAG | OpenAI-compatible client, ChromaDB, Markdown knowledge files |
 | Tests | Python `unittest` modules |
 
@@ -126,6 +126,8 @@ For split frontend/backend development, the static files may still be hosted sep
 
 ## Railway deployment preparation
 
+For a first Render Free web-only deployment, see [`DEPLOYMENT.md`](DEPLOYMENT.md). The guide keeps MQTT ingestion, the scheduler, and device commands disabled.
+
 The repository is structured so a Railway service can build from the repository root and serve both the dashboard and API from one origin. These settings are deployment instructions, not evidence that a Railway deployment has been configured or tested:
 
 1. Set the service **Root Directory** to `/` so both `backend/` and `frontend/` are available to the build and runtime.
@@ -152,31 +154,32 @@ The committed FastAPI application defines these routes:
 | `GET` | `/style.css`, `/app.js` | Public dashboard assets |
 | `GET` | `/sensors`, `/status` | Dashboard-authenticated data |
 | `GET` | `/history/sensors`, `/history/devices`, `/history/commands` | Dashboard-authenticated history |
+| `GET` | `/ai/insights` | Dashboard-authenticated advisory analysis history |
 | `POST` | `/commands` | Authenticated admin plus explicit device-command configuration |
 | `POST` | `/camera/upload` | Separate camera-upload token |
 | `GET` | `/camera/latest`, `/camera/history`, `/camera/images/{filename}` | Dashboard-authenticated image access |
 
-Camera upload authentication does not grant access to dashboard routes. Device commands remain disabled unless `ENABLE_DEVICE_COMMANDS` is explicitly enabled and the required authorization and service configuration are satisfied. Scheduler startup is separately controlled and remains disabled by default.
+Camera upload authentication does not grant access to dashboard routes. Device commands remain disabled unless `ENABLE_DEVICE_COMMANDS` is explicitly enabled and the required authorization and service configuration are satisfied. AI proposals do not execute automatically; AI command approvals are separately disabled by default and require a bench-tested duration cap.
 
-## Optional RAG examples
+## RAG analysis
 
-The RAG dependencies are separate from the normal backend requirements. From `backend/`, install them only when working on those examples:
+RAG dependencies are part of the root runtime requirements. From `backend/`, the convenience include can install the same canonical list:
 
 ```powershell
 python -m pip install -r requirements-rag.txt
 ```
 
-The example scripts use `MODEL_API_KEY` and `META_BASE_URL` from local environment configuration; those optional variables are not included in the backend template. Never put model credentials in frontend code or firmware. `ingest_knowledge.py` builds a local ChromaDB index (default path: `backend/data/chroma_db`); the committed ignore rules do not explicitly exclude that directory, so review generated files before committing. The Muse example scripts can make external model API requests when run; they are not offline tests, and their behavior has not been validated for cultivation guidance.
+RAG analysis uses the Markdown files under `backend/knowledge`, a local ChromaDB index, and the Gemini API. `MODEL_API_KEY` is backend-only; the frontend never receives it. Sensor readings and camera images are sent to Google when analysis runs. The index is generated during deployment and `backend/data/chroma_db/` is ignored by Git. AI output can be wrong; proposed commands require an authenticated admin approval and remain disabled until a duration cap is configured. See [`backend/CLOUD_DEPLOYMENT.md`](backend/CLOUD_DEPLOYMENT.md) for Render setup and scheduling limitations.
 
 ## Offline tests
 
 From `backend/`, the documented offline test command is:
 
 ```powershell
-python -m unittest test_config test_api test_schema test_camera_storage test_auth
+python -m unittest test_config test_api test_schema test_camera_storage test_camera_capture test_mqtt_camera test_supabase_camera test_auth
 ```
 
-This README update did not run the tests. A test run does not establish MQTT, MySQL, cloud storage, camera firmware, or physical-device behavior.
+These tests use dummy configuration and mocked service adapters; they do not contact MQTT, MySQL, Supabase, or hardware. Passing offline tests does not establish cloud configuration or camera-firmware behavior.
 
 ## Security and deployment notes
 
@@ -184,7 +187,7 @@ This README update did not run the tests. A test run does not establish MQTT, My
 - Use a unique high-entropy camera-upload token; firmware-embedded tokens may be extracted and must be revocable.
 - Keep the object-storage bucket private. Image retrieval is served through the authenticated backend.
 - Before public hosting, configure HTTPS and verify the camera firmware validates the backend certificate. Firmware is not present here, so its TLS behavior cannot be assessed from this repository.
-- The migration at `backend/migrations/001_initial_history_schema.sql` has not been applied. Review it and confirm the target database before using it.
+- The migrations at `backend/migrations/001_initial_history_schema.sql` and `backend/migrations/002_camera_captures.sql` are manual and have not been applied. Review each against its target database before using it.
 - Device commands and scheduler startup are not enabled by default. Do not enable them until hardware behavior has been reviewed and tested separately.
 - Review [`backend/CLOUD_DEPLOYMENT.md`](backend/CLOUD_DEPLOYMENT.md) for the remaining cloud-hosting requirements.
 

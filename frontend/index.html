@@ -74,9 +74,19 @@
 
         <section class="camera-section">
 
-    <h2>Latest Camera Image</h2>
+    <div class="section-header">
+        <h2>Camera</h2>
+        <span>Latest capture and gallery</span>
+    </div>
+
+    <div class="camera-actions">
+        <button id="cameraCaptureButton" type="button">Capture now</button>
+        <p id="cameraCaptureStatus" role="status" aria-live="polite">Manual capture is ready.</p>
+    </div>
 
     <div class="camera-card">
+
+        <h3>Latest image</h3>
 
         <img
             id="latestCameraImage"
@@ -89,8 +99,28 @@
 
     </div>
 
+    <h3>Recent captures</h3>
+    <div id="cameraGallery" class="camera-gallery" aria-live="polite"></div>
+
 </section>
 
+
+        <!-- AI analysis can be requested manually; actuator proposals stay behind separate approval gates. -->
+        <section class="section" id="aiSection">
+            <div class="section-header">
+                <h2>AI Growing Insights</h2>
+                <span>Advisory only</span>
+            </div>
+            <p class="ai-disclaimer">AI observations can be wrong. Check the cited project knowledge and your calibrated sensors before acting.</p>
+            <div id="aiRunActions" class="ai-run-actions" hidden>
+                <button id="runSensorAnalysis" type="button">Analyze sensor history</button>
+                <button id="runImageAnalysis" type="button">Capture and analyze image</button>
+            </div>
+            <p id="aiRunStatus" role="status" aria-live="polite"></p>
+            <div id="aiInsights" aria-live="polite">
+                <p>No AI analysis yet.</p>
+            </div>
+        </section>
 
         <!-- Device Control -->
         <section class="section">

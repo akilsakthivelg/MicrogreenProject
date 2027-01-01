@@ -7,8 +7,10 @@ import uuid
 import paho.mqtt.client as mqtt
 
 from config import load_backend_env, load_settings
+from camera_capture import capture_registry, normalize_request_id
 from state_manager import update_sensors, update_status
 from database import save_sensor_data, save_device_status
+from sensor_history import SupabaseSensorHistory
 
 
 TOPIC_COMMANDS = "microgreen/box1/commands"
@@ -16,6 +18,7 @@ TOPIC_SENSORS = "microgreen/box1/sensors"
 TOPIC_STATUS = "microgreen/box1/status"
 TOPIC_EVENTS = "microgreen/box1/events"
 CAMERA_COMMAND_TOPIC = "microgreen/box1/camera/commands"
+CAMERA_STATUS_TOPIC = "microgreen/box1/camera/status"
 client = None
 
 
@@ -24,6 +27,7 @@ def on_connect(client_instance, userdata, flags, reason_code, properties):
         client_instance.subscribe(TOPIC_SENSORS)
         client_instance.subscribe(TOPIC_STATUS)
         client_instance.subscribe(TOPIC_EVENTS)
+        client_instance.subscribe(CAMERA_STATUS_TOPIC)
         print("Connected to HiveMQ and subscribed to telemetry topics.")
     else:
         print("MQTT connection failed; broker returned a non-success result.")
@@ -33,9 +37,18 @@ def on_message(client_instance, userdata, msg):
     try:
         payload = json.loads(msg.payload.decode())
         settings = load_settings()
-        if msg.topic == TOPIC_SENSORS:
+        if msg.topic == CAMERA_STATUS_TOPIC:
+            capture_registry.handle_status(payload)
+        elif msg.topic == TOPIC_SENSORS:
             update_sensors(payload)
-            if settings["enable_database"]:
+            if settings.get("enable_supabase_sensor_history"):
+                try:
+                    SupabaseSensorHistory(settings["supabase"]).save(
+                        payload.get("temperature"), payload.get("humidity"), payload.get("moisture")
+                    )
+                except RuntimeError:
+                    print("Failed to save sensor history to Supabase.")
+            elif settings["enable_database"]:
                 save_sensor_data(payload.get("temperature"), payload.get("humidity"), payload.get("moisture"))
         elif msg.topic == TOPIC_STATUS:
             update_status(payload)
@@ -84,11 +97,15 @@ def stop_mqtt():
     client = None
 
 
-def _publish(topic, payload):
+def _publish(topic, payload, timeout=None):
     if client is None:
         raise RuntimeError("MQTT client is not connected.")
     result = client.publish(topic, json.dumps(payload), qos=1)
-    result.wait_for_publish()
+    if result.rc != mqtt.MQTT_ERR_SUCCESS:
+        raise RuntimeError("MQTT publish was not accepted.")
+    result.wait_for_publish(timeout=timeout)
+    if timeout is not None and not result.is_published():
+        raise TimeoutError("MQTT publish acknowledgement timed out.")
 
 
 def send_command(device, action, duration=None):
@@ -103,7 +120,11 @@ def send_command(device, action, duration=None):
 
 
 def send_camera_capture(request_id=None):
+    load_backend_env()
+    if not load_settings()["enable_mqtt_ingestion"]:
+        raise RuntimeError("Camera capture requires MQTT ingestion to be enabled.")
     if request_id is None:
         request_id = str(uuid.uuid4())
-    _publish(CAMERA_COMMAND_TOPIC, {"action": "CAPTURE", "request_id": request_id})
+    request_id = normalize_request_id(request_id)
+    _publish(CAMERA_COMMAND_TOPIC, {"action": "CAPTURE", "request_id": request_id}, timeout=10)
     return request_id
