@@ -199,8 +199,8 @@ class AIInsightService:
             client = client_factory(
                 api_key=self.config["api_key"],
                 base_url=self.config["base_url"],
-                timeout=45,
-                max_retries=1,
+                timeout=30,
+                max_retries=2,
             )
             context = "\n\n".join(
                 f"[Source: {item['source_file']}]\n{item['text']}" for item in passages

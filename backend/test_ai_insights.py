@@ -188,6 +188,18 @@ class AIInsightTests(unittest.TestCase):
         self.assertNotIn("dummy-sensitive-provider-detail", str(caught.exception))
         self.assertEqual(self.insights.saved, [])
 
+    def test_provider_client_uses_bounded_retry_settings(self):
+        created = {}
+
+        def factory(**kwargs):
+            created.update(kwargs)
+            return self.client
+
+        self.service._client_factory = factory
+        self.service.analyze_sensors()
+        self.assertEqual(created["timeout"], 30)
+        self.assertEqual(created["max_retries"], 2)
+
     def test_rag_failure_reports_retrieval_stage_without_details(self):
         def fail_retrieval(_query, top_k):
             raise RuntimeError("dummy-private-retrieval-detail")
