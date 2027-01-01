@@ -2,7 +2,7 @@ const configuredApiUrl = document.querySelector('meta[name="api-base-url"]')?.co
 const API_BASE_URL = (configuredApiUrl || (window.location.protocol === "file:" ? "http://127.0.0.1:8000" : window.location.origin)).replace(/\/$/, "");
 const API_ORIGIN = `${API_BASE_URL}`;
 let csrfToken = null;
-let refreshTimersStarted = false;
+let refreshTimerIds = [];
 let currentSession = null;
 
 async function apiFetch(path, options = {}) {
@@ -25,6 +25,9 @@ async function apiFetch(path, options = {}) {
 }
 
 function showLogin(message = "") {
+    refreshTimerIds.forEach(timerId => clearInterval(timerId));
+    refreshTimerIds = [];
+    currentSession = null;
     document.getElementById("dashboard").hidden = true;
     document.getElementById("loginPanel").hidden = false;
     document.getElementById("loginMessage").textContent = message;
@@ -39,10 +42,11 @@ function showDashboard(session) {
     const buttons = document.querySelectorAll(".device-toggle");
     buttons.forEach(button => { button.disabled = !session.can_control; });
     loadDashboard();
-    if (!refreshTimersStarted) {
-        refreshTimersStarted = true;
-        setInterval(() => { loadSensors(); loadStatus(); }, 5000);
-        setInterval(() => { loadSensorHistory(); loadCommandHistory(); loadCameraGallery(); loadAIInsights(); }, 15000);
+    if (refreshTimerIds.length === 0) {
+        refreshTimerIds = [
+            setInterval(() => { loadSensors(); loadStatus(); }, 5000),
+            setInterval(() => { loadSensorHistory(); loadCommandHistory(); loadCameraGallery(); loadAIInsights(); }, 15000),
+        ];
     }
 }
 
