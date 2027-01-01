@@ -20,6 +20,14 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+class CaptureInProgress(RuntimeError):
+    """Raised when a camera already has an unexpired capture request."""
+
+    def __init__(self, capture: dict):
+        super().__init__("A camera capture is already pending.")
+        self.capture = capture
+
+
 class CaptureRegistry:
     """Tracks pending requests in memory; completed images live in camera storage."""
 
@@ -29,9 +37,25 @@ class CaptureRegistry:
         self._requests: dict[str, dict] = {}
 
     def create(self) -> dict:
-        request_id = str(uuid.uuid4())
         now = _utc_now()
         with self._lock:
+            now_monotonic = time.monotonic()
+            for record in self._requests.values():
+                if (
+                    record["status"] in {"requested", "capturing"}
+                    and now_monotonic - record["_created_monotonic"] >= self.timeout_seconds
+                ):
+                    record["status"] = "failed"
+                    record["error"] = "Camera did not upload an image before the request timed out"
+                    record["updated_at"] = now.isoformat()
+            pending = next(
+                (record for record in self._requests.values()
+                 if record["status"] in {"requested", "capturing"}),
+                None,
+            )
+            if pending is not None:
+                raise CaptureInProgress(self._public_record(pending))
+            request_id = str(uuid.uuid4())
             if len(self._requests) >= 1000:
                 oldest = min(self._requests, key=lambda key: self._requests[key]["_created_monotonic"])
                 self._requests.pop(oldest, None)

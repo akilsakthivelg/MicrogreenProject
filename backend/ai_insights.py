@@ -147,6 +147,7 @@ class AIInsightService:
     def __init__(
         self, config, sensor_history, camera_metadata, camera_storage, insight_repository,
         *, retrieve_fn=None, client_factory=None, capture_sender=None, wait_seconds=3,
+        capture_registry=None,
     ):
         self.config = config
         self.sensor_history = sensor_history
@@ -157,6 +158,7 @@ class AIInsightService:
         self._client_factory = client_factory
         self._capture_sender = capture_sender
         self._wait_seconds = wait_seconds
+        self._capture_registry = capture_registry
 
     def recent(self, limit=10):
         return self.insight_repository.recent(limit)
@@ -213,15 +215,31 @@ class AIInsightService:
                         "url": "data:image/jpeg;base64," + base64.b64encode(image).decode("ascii")
                     }},
                 ]
-            response = client.chat.completions.create(
-                model=self.config["model"],
-                messages=[
-                    {"role": "system", "content": _SYSTEM_PROMPT},
-                    {"role": "user", "content": content},
-                ],
-                response_format={"type": "json_object"},
-                max_tokens=700,
-            )
+            messages = [
+                {"role": "system", "content": _SYSTEM_PROMPT},
+                {"role": "user", "content": content},
+            ]
+            models = [self.config["model"]]
+            fallback_model = self.config.get("fallback_model")
+            if fallback_model and fallback_model != models[0]:
+                models.append(fallback_model)
+            response = None
+            for model_index, model in enumerate(models):
+                try:
+                    response = client.chat.completions.create(
+                        model=model,
+                        messages=messages,
+                        response_format={"type": "json_object"},
+                        max_tokens=700,
+                    )
+                    break
+                except Exception as error:
+                    status = getattr(error, "status_code", None)
+                    if model_index == 0 and len(models) > 1 and status == 503:
+                        continue
+                    if not isinstance(status, int) or not 100 <= status <= 599:
+                        status = None
+                    raise AIAnalysisStageError("provider", type(error).__name__, status) from None
             choice = response.choices[0]
             result = choice.message.content
             if getattr(choice, "finish_reason", None) in {"length", "max_tokens"}:
@@ -230,6 +248,8 @@ class AIInsightService:
             raise
         except Exception as error:
             # Provider exceptions can contain request metadata; keep logs and callers sanitized.
+            if isinstance(error, AIAnalysisStageError):
+                raise
             status = getattr(error, "status_code", None)
             if not isinstance(status, int) or not 100 <= status <= 599:
                 status = None
@@ -320,7 +340,11 @@ class AIInsightService:
         return result
 
     def analyze_fresh_image(self):
-        request_id = str(uuid.uuid4())
+        registry = self._capture_registry
+        if registry is None:
+            from camera_capture import capture_registry as registry
+        capture = registry.create()
+        request_id = capture["request_id"]
         capture_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc)
         capture_request = {
@@ -336,49 +360,81 @@ class AIInsightService:
             "humidity": None,
             "moisture": None,
         }
-        self.camera_metadata.create_requested(capture_request)
+        try:
+            self.camera_metadata.create_requested(capture_request)
+        except Exception as error:
+            registry.mark_failed(request_id, "Capture metadata could not be saved")
+            raise AIAnalysisStageError("camera_metadata_create", type(error).__name__) from None
         sender = self._capture_sender
         if sender is None:
             from mqtt_client import send_camera_capture
             sender = send_camera_capture
         try:
             sender(request_id)
-        except Exception:
-            self.camera_metadata.update_status(capture_id, "failed")
-            raise RuntimeError("Camera capture request could not be sent.") from None
+        except Exception as error:
+            registry.mark_failed(request_id, "Camera request could not be sent")
+            try:
+                self.camera_metadata.update_status(capture_id, "failed")
+            except Exception:
+                pass
+            raise AIAnalysisStageError("camera_command_publish", type(error).__name__) from None
 
         deadline = time.monotonic() + self.config["capture_timeout_seconds"]
         record = None
         while time.monotonic() < deadline:
-            record = self.camera_metadata.get_by_request_id(request_id)
-            if record and record.get("upload_status") in {"uploaded", "failed"}:
+            try:
+                record = self.camera_metadata.get_by_request_id(request_id)
+            except Exception as error:
+                raise AIAnalysisStageError("camera_metadata_lookup", type(error).__name__) from None
+            capture_state = registry.get(request_id)
+            if (record and record.get("upload_status") in {"uploaded", "failed"}) or (
+                capture_state and capture_state.get("status") == "failed"
+            ):
                 break
             time.sleep(min(self._wait_seconds, max(0, deadline - time.monotonic())))
         if not record or record.get("upload_status") != "uploaded":
-            self.camera_metadata.update_status(capture_id, "failed")
-            raise RuntimeError("Camera did not upload the scheduled image before timeout.")
+            registry.mark_failed(request_id, "Camera did not upload an image before the request timed out")
+            try:
+                self.camera_metadata.update_status(capture_id, "failed")
+            except Exception:
+                pass
+            raise AIAnalysisStageError("camera_upload", "not_uploaded") from None
+        registry.mark_uploaded(request_id)
         storage = self.camera_storage
-        image = storage.read_path(record["object_path"]) if hasattr(storage, "read_path") else storage.read(record["filename"])
-        readings = self.sensor_history.recent(1)
+        try:
+            image = storage.read_path(record["object_path"]) if hasattr(storage, "read_path") else storage.read(record["filename"])
+        except Exception as error:
+            raise AIAnalysisStageError("camera_image_read", type(error).__name__) from None
+        try:
+            readings = self.sensor_history.recent(1)
+        except Exception as error:
+            raise AIAnalysisStageError("sensor_history", type(error).__name__) from None
         query = (
             "Inspect this fresh microgreen canopy photograph. Describe visible evidence only; do not infer "
             "disease or food safety. Separate observations from hypotheses and give conservative inspections. "
             f"Latest sensor readings: {json.dumps(readings, ensure_ascii=True)}"
         )
-        result, sources, recommendations = self._generate(query, self._retrieve(query), image=image)
-        self.insight_repository.save(
-            analysis_type="image", result=result, sources=sources, recommendations=recommendations,
-            sensor_snapshot=readings[0] if readings else None,
-            capture_id=record.get("capture_id"), captured_at=record.get("captured_at"),
-        )
+        try:
+            passages = self._retrieve(query)
+        except Exception as error:
+            raise AIAnalysisStageError("rag_retrieval", type(error).__name__) from None
+        result, sources, recommendations = self._generate(query, passages, image=image)
+        try:
+            self.insight_repository.save(
+                analysis_type="image", result=result, sources=sources, recommendations=recommendations,
+                sensor_snapshot=readings[0] if readings else None,
+                capture_id=record.get("capture_id"), captured_at=record.get("captured_at"),
+            )
+        except Exception as error:
+            raise AIAnalysisStageError("insight_persistence", type(error).__name__) from None
         return result
 
 
-def create_ai_service(settings, sensor_history, camera_metadata, camera_storage):
+def create_ai_service(settings, sensor_history, camera_metadata, camera_storage, capture_registry=None):
     if not settings.get("enable_ai_analysis"):
         return None
     repository = SupabaseAIInsightRepository(settings["supabase"])
     return AIInsightService(
         settings["ai"], sensor_history, camera_metadata, camera_storage, repository,
-        wait_seconds=3,
+        wait_seconds=3, capture_registry=capture_registry,
     )

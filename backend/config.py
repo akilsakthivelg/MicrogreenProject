@@ -210,6 +210,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> dict:
         )
     ai_api_key = source.get("MODEL_API_KEY", "").strip()
     ai_model = source.get("AI_MODEL", "gemini-3.8-flash").strip()
+    ai_fallback_model = source.get("AI_FALLBACK_MODEL", "gemini-3.5-flash-lite").strip() or None
     ai_base_url = source.get(
         "AI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/"
     ).strip()
@@ -218,6 +219,8 @@ def load_settings(environ: Mapping[str, str] | None = None) -> dict:
             raise RuntimeError("Missing required environment variable: MODEL_API_KEY")
         if not ai_model or len(ai_model) > 128:
             raise RuntimeError("AI_MODEL must be a non-empty model identifier of at most 128 characters.")
+        if ai_fallback_model and len(ai_fallback_model) > 128:
+            raise RuntimeError("AI_FALLBACK_MODEL must be a model identifier of at most 128 characters.")
         try:
             parsed_ai_url = urlsplit(ai_base_url)
             valid_ai_url = (
@@ -385,6 +388,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> dict:
         settings["ai"] = {
             "api_key": ai_api_key,
             "model": ai_model,
+            "fallback_model": ai_fallback_model,
             "base_url": ai_base_url,
             "capture_timeout_seconds": camera_capture_timeout,
             "camera_device_id": settings["camera_device_id"],

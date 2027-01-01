@@ -1,6 +1,6 @@
 import unittest
 
-from camera_capture import CaptureRegistry, normalize_request_id
+from camera_capture import CaptureInProgress, CaptureRegistry, normalize_request_id
 
 
 REQUEST_ID = "123e4567-e89b-42d3-a456-426614174000"
@@ -37,6 +37,23 @@ class CameraCaptureTests(unittest.TestCase):
         self.assertIn("timed out", failed["error"])
         registry.mark_uploaded(request["request_id"])
         self.assertEqual(registry.get(request["request_id"])["status"], "uploaded")
+
+    def test_only_one_unexpired_capture_can_be_pending(self):
+        registry = CaptureRegistry(timeout_seconds=60)
+        first = registry.create()
+        with self.assertRaises(CaptureInProgress) as caught:
+            registry.create()
+        self.assertEqual(caught.exception.capture["request_id"], first["request_id"])
+        registry.mark_failed(first["request_id"])
+        second = registry.create()
+        self.assertNotEqual(second["request_id"], first["request_id"])
+
+    def test_timed_out_capture_does_not_block_a_new_request(self):
+        registry = CaptureRegistry(timeout_seconds=0)
+        first = registry.create()
+        second = registry.create()
+        self.assertEqual(registry.get(first["request_id"])["status"], "failed")
+        self.assertEqual(second["status"], "requested")
 
     def test_request_ids_must_be_uuid_values(self):
         self.assertEqual(normalize_request_id(REQUEST_ID), REQUEST_ID)

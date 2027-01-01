@@ -15,7 +15,7 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.concurrency import run_in_threadpool
 
 from auth import AuthDependencyUnavailable, AuthManager
-from camera_capture import capture_registry, normalize_request_id
+from camera_capture import CaptureInProgress, capture_registry, normalize_request_id
 from camera_auth import CameraUploadAuthenticator
 from config import load_backend_env, load_settings
 from camera_storage import create_camera_storage
@@ -66,7 +66,8 @@ app.state.camera_metadata = create_capture_repository(SETTINGS)
 app.state.sensor_history = create_sensor_history(SETTINGS)
 app.state.command_history = create_command_history(SETTINGS)
 app.state.ai_service = create_ai_service(
-    SETTINGS, app.state.sensor_history, app.state.camera_metadata, app.state.camera_storage
+    SETTINGS, app.state.sensor_history, app.state.camera_metadata, app.state.camera_storage,
+    capture_registry=capture_registry,
 )
 app.state.camera_upload_auth = CameraUploadAuthenticator(
     token=SETTINGS["camera_upload_token"],
@@ -495,6 +496,8 @@ def run_ai_analysis(analysis_type: str, request: Request):
             service.analyze_sensors()
         else:
             service.analyze_fresh_image()
+    except CaptureInProgress:
+        raise HTTPException(status_code=409, detail="A camera capture is already pending") from None
     except Exception as error:
         if isinstance(error, AIAnalysisStageError):
             logger.warning(
@@ -596,11 +599,13 @@ async def upload_camera_image(request: Request):
     capture_id = str(uuid.uuid4())
     filename = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}_{capture_id.replace('-', '')}.jpg"
     object_stored = False
+    persistence_stage = "storage"
     try:
         stored = await run_in_threadpool(
             request.app.state.camera_storage.save, filename, image_data, request_id, captured_at
         )
         object_stored = True
+        persistence_stage = "metadata"
         record = capture_metadata(
             capture_id=capture_id,
             request_id=request_id,
@@ -613,7 +618,11 @@ async def upload_camera_image(request: Request):
         )
         uploaded_record = await run_in_threadpool(request.app.state.camera_metadata.record_uploaded, record)
     except Exception as error:
-        logger.warning("camera_upload_persistence_failed error_type=%s", type(error).__name__)
+        logger.warning(
+            "camera_upload_persistence_failed stage=%s error_type=%s",
+            persistence_stage,
+            type(error).__name__,
+        )
         if request_id is not None:
             capture_registry.mark_failed(request_id, "Image or metadata could not be saved")
         detail = "Camera storage is unavailable" if not object_stored else "Camera image could not be fully recorded"
@@ -675,7 +684,10 @@ async def get_camera_history(request: Request, limit: int = 20):
 def request_camera_capture():
     if not app.state.settings["enable_mqtt_ingestion"]:
         raise HTTPException(status_code=503, detail="Camera capture is unavailable because MQTT ingestion is disabled")
-    capture = capture_registry.create()
+    try:
+        capture = capture_registry.create()
+    except CaptureInProgress:
+        raise HTTPException(status_code=409, detail="A camera capture is already pending") from None
     metadata_request = {
         "capture_id": str(uuid.uuid4()),
         "request_id": capture["request_id"],

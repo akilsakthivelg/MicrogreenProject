@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from ai_insights import AIInsightService, SupabaseAIInsightRepository
 from ai_scheduler import start_ai_scheduler, scheduler
+from camera_capture import CaptureRegistry
 from config import load_settings
 
 
@@ -101,12 +102,14 @@ class AIInsightTests(unittest.TestCase):
         self.client = make_client()
         self.insights = FakeInsights()
         self.metadata = FakeMetadata()
+        self.registry = CaptureRegistry(timeout_seconds=60)
         self.service = AIInsightService(
             {"api_key": "dummy-api-key", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
              "model": "gemini-test", "capture_timeout_seconds": 1, "camera_device_id": "dummy-camera"},
             FakeHistory(), self.metadata, FakeStorage(), self.insights,
             retrieve_fn=lambda _query, top_k: [{"source_file": "crop-notes.md", "text": "Example advice."}],
             client_factory=lambda **_kwargs: self.client,
+            capture_registry=self.registry,
         )
 
     def test_sensor_analysis_uses_retrieved_sources_and_persists_advisory_result(self):
@@ -129,10 +132,24 @@ class AIInsightTests(unittest.TestCase):
         self.service._capture_sender = send_capture
         self.service.analyze_fresh_image()
         self.assertEqual(self.metadata.record["camera_id"], "dummy-camera")
+        self.assertEqual(self.registry.get(self.metadata.record["request_id"])["status"], "uploaded")
         self.assertEqual(self.insights.saved[0]["analysis_type"], "image")
         message = self.client.kwargs["messages"][1]["content"]
         self.assertEqual(message[1]["type"], "image_url")
         self.assertTrue(message[1]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+
+    def test_camera_failure_status_stops_image_wait_without_provider_call(self):
+        self.service._wait_seconds = 0
+
+        def send_capture(request_id):
+            self.registry.handle_status({"request_id": request_id, "status": "failed"})
+
+        self.service._capture_sender = send_capture
+        with self.assertRaises(RuntimeError) as caught:
+            self.service.analyze_fresh_image()
+        self.assertEqual(caught.exception.stage, "camera_upload")
+        self.assertEqual(self.insights.saved, [])
+        self.assertEqual(self.client.kwargs, None)
 
     def test_model_recommendations_are_reduced_to_allowlisted_bounded_fields(self):
         raw = '{"summary":"Check canopy.","recommendations":[' \
@@ -187,6 +204,41 @@ class AIInsightTests(unittest.TestCase):
         self.assertEqual(caught.exception.provider_status, 429)
         self.assertNotIn("dummy-sensitive-provider-detail", str(caught.exception))
         self.assertEqual(self.insights.saved, [])
+
+    def test_primary_503_uses_configured_fallback_model(self):
+        calls = []
+
+        def complete(**kwargs):
+            calls.append(kwargs["model"])
+            if len(calls) == 1:
+                failure = RuntimeError("dummy transient provider detail")
+                failure.status_code = 503
+                raise failure
+            return SimpleNamespace(choices=[SimpleNamespace(
+                message=SimpleNamespace(content='{"summary":"Fallback succeeded.","recommendations":[]}'),
+                finish_reason="stop",
+            )])
+
+        self.client.chat.completions.create = complete
+        self.service.config["fallback_model"] = "gemini-test-lite"
+        self.assertEqual(self.service.analyze_sensors(), "Fallback succeeded.")
+        self.assertEqual(calls, ["gemini-test", "gemini-test-lite"])
+
+    def test_non_503_provider_failure_does_not_use_fallback(self):
+        calls = []
+
+        def fail_request(**kwargs):
+            calls.append(kwargs["model"])
+            failure = RuntimeError("dummy provider detail")
+            failure.status_code = 429
+            raise failure
+
+        self.client.chat.completions.create = fail_request
+        self.service.config["fallback_model"] = "gemini-test-lite"
+        with self.assertRaises(RuntimeError) as caught:
+            self.service.analyze_sensors()
+        self.assertEqual(caught.exception.provider_status, 429)
+        self.assertEqual(calls, ["gemini-test"])
 
     def test_provider_client_uses_bounded_retry_settings(self):
         created = {}
@@ -289,6 +341,24 @@ class AIInsightTests(unittest.TestCase):
         self.assertFalse(settings["enable_ai_scheduler"])
         with self.assertRaisesRegex(RuntimeError, "MODEL_API_KEY"):
             load_settings(dict(base, ENABLE_AI_ANALYSIS="true"))
+
+    def test_fallback_model_is_configurable_and_can_be_disabled(self):
+        values = {
+            "PUBLIC_DEPLOYMENT": "false", "AUTH_USERNAME": "test-user",
+            "AUTH_PASSWORD_HASH": "$argon2id$v=19$m=65536,t=3,p=4$c2FsdHNhbHQ$AAAAAAAAAAAAAAAAAAAAAA",
+            "AUTH_ROLE": "viewer", "CAMERA_STORAGE_BACKEND": "supabase",
+            "ENABLE_AI_ANALYSIS": "true", "ENABLE_MQTT_INGESTION": "true",
+            "ENABLE_SUPABASE_SENSOR_HISTORY": "true", "MODEL_API_KEY": "dummy-api-key",
+            "MQTT_HOST": "dummy.mqtt.example", "MQTT_PORT": "8883",
+            "MQTT_USERNAME": "dummy-user", "MQTT_PASSWORD": "dummy-password",
+            "SUPABASE_URL": "https://dummy-project.supabase.co",
+            "SUPABASE_SERVICE_ROLE_KEY": "dummy-service-role-key",
+            "SUPABASE_STORAGE_BUCKET": "dummy-bucket",
+        }
+        settings = load_settings(dict(values, AI_FALLBACK_MODEL="gemini-test-lite"))
+        self.assertEqual(settings["ai"]["fallback_model"], "gemini-test-lite")
+        settings = load_settings(dict(values, AI_FALLBACK_MODEL=""))
+        self.assertIsNone(settings["ai"]["fallback_model"])
 
     def test_ai_migration_keeps_insights_private(self):
         sql = (Path(__file__).parent / "migrations" / "005_ai_insights.sql").read_text().lower()

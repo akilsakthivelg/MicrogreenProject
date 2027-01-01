@@ -1,6 +1,7 @@
 import argparse
 import json
 import ssl
+import uuid
 
 import paho.mqtt.client as mqtt
 
@@ -33,10 +34,13 @@ def main(argv=None):
 
         payload = {
             "action": "CAPTURE",
-            "request_id": "test_002",
+            "request_id": str(uuid.uuid4()),
         }
         result = client.publish(TOPIC, json.dumps(payload), qos=1)
         result.wait_for_publish(timeout=10)
+        if not result.is_published():
+            print("Camera capture request was not confirmed by MQTT.")
+            return 1
         print("Capture command sent.")
     except Exception as exc:
         # Avoid printing exception details, which can contain connection data.
